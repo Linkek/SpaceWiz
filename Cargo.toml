@@ -1,0 +1,23 @@
+[package]
+name = "spacewiz"
+version = "0.1.1"
+edition = "2024"
+default-run = "spacewiz"
+description = "A native disk-space explorer with a live interactive treemap"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:rfd"]
+
+[[bin]]
+name = "spacewiz"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[dependencies]
+eframe = { version = "0.34.3", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+rfd = { version = "0.17.2", optional = true }
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

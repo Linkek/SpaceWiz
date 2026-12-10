@@ -1,0 +1,129 @@
+name: Native desktop
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  format:
+    name: Rust formatting
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  native:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1-mesa-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Lint
+        run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-targets --target ${{ matrix.target }}
+      - name: Build release
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Smoke test release scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          scanner="target/${{ matrix.target }}/release/spacewiz-scan"
+          if [[ "$RUNNER_OS" == Windows ]]; then scanner+=.exe; fi
+          fixture="$(mktemp -d)"
+          printf 'SpaceWiz' > "$fixture/sample.txt"
+          result="$("$scanner" "$fixture" | tr -d '\r')"
+          grep -Fx 'files=1' <<< "$result"
+          grep -Fx 'apparent_bytes=8' <<< "$result"
+          grep -Fx 'errors=0' <<< "$result"
+          "$scanner" --version
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Compress-Archive -LiteralPath 'target/${{ matrix.target }}/release/spacewiz.exe', 'target/${{ matrix.target }}/release/spacewiz-scan.exe' -DestinationPath 'dist/spacewiz-${{ matrix.target }}.zip'
+      - name: Package Linux executables
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" spacewiz spacewiz-scan
+      - name: Package macOS application
+        if: runner.os == 'macOS'
+        run: |
+          python3 <<'PY'
+          import json
+          import plistlib
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          metadata = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"
+          ]))
+          package = next(package for package in metadata["packages"] if package["name"] == "spacewiz")
+          contents = Path("package/SpaceWiz.app/Contents")
+          (contents / "MacOS").mkdir(parents=True)
+          release = Path("target/${{ matrix.target }}/release")
+          shutil.copy2(release / "spacewiz", contents / "MacOS/spacewiz")
+          shutil.copy2(release / "spacewiz-scan", "package/spacewiz-scan")
+          with (contents / "Info.plist").open("wb") as file:
+              plistlib.dump({
+                  "CFBundleName": "SpaceWiz",
+                  "CFBundleDisplayName": "SpaceWiz",
+                  "CFBundleExecutable": "spacewiz",
+                  "CFBundleIdentifier": "org.spacewiz.SpaceWiz",
+                  "CFBundleInfoDictionaryVersion": "6.0",
+                  "CFBundlePackageType": "APPL",
+                  "CFBundleShortVersionString": package["version"],
+                  "CFBundleVersion": package["version"],
+                  "NSHighResolutionCapable": True,
+              }, file)
+          PY
+          plutil -lint package/SpaceWiz.app/Contents/Info.plist
+          mkdir -p dist
+          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C package SpaceWiz.app spacewiz-scan
+      - name: Upload portable build
+        uses: actions/upload-artifact@v7
+        with:
+          name: spacewiz-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
