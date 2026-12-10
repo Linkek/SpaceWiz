@@ -248,22 +248,33 @@ impl SpaceWizApp {
         self.volume_discovery = Some(receiver);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(volumes::list());
+            let mut volumes = volumes::list();
+            if sender.send(volumes.clone()).is_err() {
+                return;
+            }
             ctx.request_repaint();
+            // Roots become selectable before any filesystem statistics query.
+            for index in 0..volumes.len() {
+                if volumes[index].capacity.is_some() {
+                    continue;
+                }
+                if let Some(capacity) = volumes::capacity(&volumes[index].path) {
+                    volumes[index].capacity = Some(capacity);
+                    if sender.send(volumes.clone()).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            }
         });
     }
 
     fn volume_buttons(&mut self, ui: &mut egui::Ui) {
         let mut selected = None;
+        let card_width = 224.0_f32.min(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             for volume in &self.volumes {
-                let button = egui::Button::new(RichText::new(&volume.label).strong())
-                    .min_size(Vec2::new(108.0, 48.0));
-                if ui
-                    .add(button)
-                    .on_hover_text(format!("Scan entire volume {}", volume.path.display()))
-                    .clicked()
-                {
+                if volume_card(ui, volume, card_width).clicked() {
                     selected = Some(volume.path.clone());
                 }
             }
@@ -271,13 +282,13 @@ impl SpaceWizApp {
         if let Some(path) = selected {
             self.start_scan(path);
         }
-        if self.volume_discovery.is_some() {
+        if self.volume_discovery.is_some() && self.volumes.is_empty() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Finding volumes…");
             });
         } else if self.volumes.is_empty() {
-            ui.label(RichText::new("Enter a volume root using Scan path.").color(MUTED));
+            ui.label(RichText::new("Use New scan to enter a drive or network path.").color(MUTED));
         }
     }
 
@@ -337,7 +348,17 @@ impl SpaceWizApp {
                 files: node.files,
             }
         };
-        let entries: Vec<Entry> = folder.children.iter().map(|&id| make_entry(id)).collect();
+        let entries = if folder.parent.is_none() && !folder.is_dir() && scan.progress().finished {
+            // A file or link can be the scan root when opened by path. It has
+            // no parent row in this tree, so give the item itself a visible row.
+            if self.view.entries.is_empty() {
+                self.show_map = false;
+                self.selected = Some(self.current);
+            }
+            vec![make_entry(self.current)]
+        } else {
+            folder.children.iter().map(|&id| make_entry(id)).collect()
+        };
         let mut crumbs = Vec::new();
         let mut ancestor = Some(self.current);
         while let Some(id) = ancestor {
@@ -755,6 +776,12 @@ impl SpaceWizApp {
             .scan
             .as_ref()
             .and_then(|scan| scan.tree.read().ok().map(|tree| tree.path(self.current)));
+        let current_kind = self
+            .view
+            .entries
+            .first()
+            .filter(|e| e.id == self.current)
+            .map_or(NodeKind::Directory, |entry| entry.kind);
         ui.horizontal(|ui| {
             let can_back = self.navigation.cursor > 0;
             if ui
@@ -820,17 +847,29 @@ impl SpaceWizApp {
                         self.rescan();
                         ui.close();
                     }
-                    if ui.button("Copy current folder path").clicked() {
+                    if ui
+                        .button(if current_kind == NodeKind::Directory {
+                            "Copy current folder path"
+                        } else {
+                            "Copy item path"
+                        })
+                        .clicked()
+                    {
                         if let Some(path) = &current_path {
                             ctx.copy_text(path.to_string_lossy().into_owned());
                         }
                         ui.close();
                     }
                 });
-                if icons::button(ui, Icon::Open, "Show current folder in file manager").clicked()
+                let reveal_label = if current_kind == NodeKind::Directory {
+                    "Show current folder in file manager"
+                } else {
+                    "Show item in file manager"
+                };
+                if icons::button(ui, Icon::Open, reveal_label).clicked()
                     && let Some(path) = &current_path
                 {
-                    self.show_in_manager(path, NodeKind::Directory);
+                    self.show_in_manager(path, current_kind);
                 }
             });
         });
@@ -1369,14 +1408,19 @@ impl eframe::App for SpaceWizApp {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root_ui.ctx().clone();
         if let Some(receiver) = &self.volume_discovery {
-            match receiver.try_recv() {
-                Ok(volumes) => {
-                    self.volumes = volumes;
-                    self.volume_discovery = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.volume_discovery = None,
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(100));
+            loop {
+                match receiver.try_recv() {
+                    Ok(volumes) => {
+                        self.volumes = volumes;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.volume_discovery = None;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                        break;
+                    }
                 }
             }
         }
@@ -1519,6 +1563,89 @@ impl Drop for SpaceWizApp {
 
 fn sort_entries(entries: &mut [Entry]) {
     entries.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+}
+
+fn volume_card(ui: &mut egui::Ui, volume: &Volume, width: f32) -> egui::Response {
+    let response = ui.add_sized(
+        [width, 106.0],
+        egui::Button::new("").fill(PANEL).corner_radius(10),
+    );
+    let rect = response.rect;
+    let painter = ui.painter().with_clip_rect(rect.shrink(8.0));
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            9,
+            Stroke::new(1.0_f32, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    icons::draw(
+        &painter,
+        egui::Rect::from_min_size(rect.min + Vec2::new(16.0, 17.0), Vec2::splat(24.0)),
+        Icon::Drive,
+        ACCENT,
+    );
+    let label = if volume.label.ends_with(':') {
+        volume.path.to_string_lossy().into_owned()
+    } else {
+        volume.label.clone()
+    };
+    let mut title = egui::text::LayoutJob::simple(
+        label,
+        FontId::proportional(17.0),
+        TEXT,
+        (width - 66.0).max(0.0),
+    );
+    title.wrap.max_rows = 1;
+    let title = painter.layout_job(title);
+    painter.galley(rect.min + Vec2::new(52.0, 19.0), title, TEXT);
+    let capacity_text = volume.capacity.map(|capacity| {
+        format!(
+            "{} free of {}",
+            format_bytes(capacity.free),
+            format_bytes(capacity.total)
+        )
+    });
+    if let Some(capacity) = volume.capacity {
+        painter.text(
+            rect.min + Vec2::new(16.0, 54.0),
+            Align2::LEFT_TOP,
+            capacity_text.as_deref().unwrap_or_default(),
+            FontId::proportional(12.0),
+            MUTED,
+        );
+        let bar = egui::Rect::from_min_size(
+            rect.min + Vec2::new(16.0, 80.0),
+            Vec2::new((width - 32.0).max(0.0), 5.0),
+        );
+        painter.rect_filled(bar, 3, LINE);
+        let used = 1.0 - capacity.free as f64 / capacity.total.max(1) as f64;
+        let fill = egui::Rect::from_min_size(
+            bar.min,
+            Vec2::new(bar.width() * used.clamp(0.0, 1.0) as f32, bar.height()),
+        );
+        painter.rect_filled(fill, 3, ACCENT);
+    } else {
+        painter.text(
+            rect.min + Vec2::new(16.0, 64.0),
+            Align2::LEFT_TOP,
+            "Scan volume",
+            FontId::proportional(12.0),
+            ACCENT,
+        );
+    }
+    let description = format!(
+        "Scan entire volume {}{}",
+        volume.path.display(),
+        capacity_text
+            .map(|text| format!(" · {text}"))
+            .unwrap_or_default()
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &description)
+    });
+    response.on_hover_text(description)
 }
 
 fn tab_button(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
@@ -2107,6 +2234,19 @@ mod navigation_tests {
     use super::*;
 
     #[test]
+    fn a_single_file_scan_lands_on_the_actual_file() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let scan = ScanHandle::start(path.clone(), Default::default());
+        scan.wait();
+        let app = SpaceWizApp::new(&egui::Context::default(), Some((path.clone(), scan)));
+        assert!(!app.show_map);
+        assert_eq!(app.view.entries.len(), 1);
+        let (entry, selected_path) = app.selected_entry().unwrap();
+        assert_eq!(entry.kind, NodeKind::File);
+        assert_eq!(selected_path, path);
+    }
+
+    #[test]
     fn location_chooser_shortcut_opens_and_escape_closes_at_compact_width() {
         let ctx = egui::Context::default();
         let mut app = SpaceWizApp::new(&ctx, None);
@@ -2162,5 +2302,91 @@ mod navigation_tests {
         assert_eq!(navigation.back(), None);
         assert_eq!(navigation.forward(), Some(4));
         assert_eq!(navigation.forward(), None);
+    }
+}
+
+#[cfg(test)]
+mod volume_card_tests {
+    use super::*;
+
+    fn draw(
+        ctx: &egui::Context,
+        volume: &Volume,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, egui::Rect, bool) {
+        let mut rect = egui::Rect::NOTHING;
+        let mut clicked = false;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(260.0, 180.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let response = volume_card(ui, volume, 224.0);
+                rect = response.rect;
+                clicked = response.clicked();
+            },
+        );
+        (output, rect, clicked)
+    }
+
+    fn has_text(output: &egui::FullOutput, text: &str) -> bool {
+        output.shapes.iter().any(|shape| matches!(&shape.shape, egui::epaint::Shape::Text(shape) if shape.galley.text() == text))
+    }
+
+    #[test]
+    fn drive_card_is_selectable_before_and_after_capacity_arrives() {
+        let ctx = egui::Context::default();
+        let mut volume = Volume {
+            label: "C:".into(),
+            path: PathBuf::from("C:\\"),
+            capacity: None,
+        };
+        let (output, initial_rect, _) = draw(&ctx, &volume, Vec::new());
+        assert!(has_text(&output, "C:\\"));
+        assert!(has_text(&output, "Scan volume"));
+        for capacity in [
+            None,
+            Some(volumes::Capacity {
+                total: 1_000_000_000,
+                free: 250_000_000,
+            }),
+        ] {
+            volume.capacity = capacity;
+            let (output, rect, _) = draw(&ctx, &volume, Vec::new());
+            assert_eq!(rect, initial_rect);
+            if let Some(capacity) = capacity {
+                assert!(has_text(
+                    &output,
+                    &format!(
+                        "{} free of {}",
+                        format_bytes(capacity.free),
+                        format_bytes(capacity.total)
+                    )
+                ));
+            }
+            for pressed in [true, false] {
+                let (_, _, clicked) = draw(
+                    &ctx,
+                    &volume,
+                    vec![
+                        egui::Event::PointerMoved(rect.center()),
+                        egui::Event::PointerButton {
+                            pos: rect.center(),
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+                if !pressed {
+                    assert!(clicked);
+                }
+            }
+        }
     }
 }

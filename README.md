@@ -31,7 +31,7 @@ install -Dm644 share/icons/hicolor/scalable/apps/org.spacewiz.SpaceWiz.svg ~/.lo
 
 ## Get started
 
-1. **Pick a starting point.** Click a drive on the home screen to scan the entire volume. **New scan** also accepts a folder or network path. You can explore results as they arrive. **Stop scan** keeps what SpaceWiz has found.
+1. **Pick a starting point.** Drive cards show available space when the system reports it. Click a drive to scan the entire volume. **New scan** also accepts a folder, a single file, or a network path. You can explore results as they arrive. **Stop scan** keeps what SpaceWiz has found.
 2. **Follow the space.** The area of each block shows its share of the folder’s bytes. Large blocks preview their contents. Click anywhere inside a folder to expand it one level. Click a file to see its size and location. **List** also shows empty files, links, and skipped mounts.
 3. **Move around.** Follow the breadcrumbs to an ancestor or use the Back and Forward arrows to retrace your route. Right-click a map block or list row for **Show in file manager** and **Copy path**. The arrow beside **More** opens the current folder in your file manager. **More** includes **Copy current folder path**. Linux desktops without item selection support open the containing directory.
 4. **Jump by name.** **Find** searches files and folders across the entire scan. Pick a result to open its folder or locate the file in the list. Use **Filter this folder** to narrow just the current view.

@@ -219,13 +219,18 @@ fn changed() -> io::Error {
 
 #[cfg(test)]
 pub(crate) fn fixture_target(path: PathBuf) -> CleanupTarget {
+    #[cfg(windows)]
+    platform::set_fixture_owner(&path).expect("Set fixture folder owner to current user");
     open_target(path).expect("Fixture root")
 }
 
 #[cfg(test)]
 pub(crate) fn fixture_entry(path: PathBuf, bytes: u64) -> CleanupEntry {
-    let target =
-        open_target(path.parent().expect("Fixture parent").to_path_buf()).expect("Fixture root");
+    let target = fixture_target(path.parent().expect("Fixture parent").to_path_buf());
+    #[cfg(windows)]
+    if path.exists() {
+        platform::set_fixture_owner(&path).expect("Set fixture file owner to current user");
+    }
     let modified = SystemTime::now() - MINIMUM_AGE - Duration::from_secs(60);
     CleanupEntry {
         name: path.file_name().expect("Fixture filename").to_os_string(),
@@ -259,12 +264,21 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
+            #[cfg(windows)]
+            platform::set_fixture_owner(&path).expect("Set fixture folder owner to current user");
             Self(path)
         }
 
-        fn old_file(&self, name: &str, bytes: usize) -> PathBuf {
+        fn file(&self, name: &str, bytes: usize) -> PathBuf {
             let path = self.0.join(name);
             fs::write(&path, vec![1u8; bytes]).unwrap();
+            #[cfg(windows)]
+            platform::set_fixture_owner(&path).expect("Set fixture file owner to current user");
+            path
+        }
+
+        fn old_file(&self, name: &str, bytes: usize) -> PathBuf {
+            let path = self.file(name, bytes);
             let file = File::options().write(true).open(&path).unwrap();
             let modified = SystemTime::now() - MINIMUM_AGE - Duration::from_secs(3600);
             file.set_times(FileTimes::new().set_modified(modified))
@@ -289,8 +303,10 @@ mod tests {
         let selected = fixture.old_file("selected.tmp", 19);
         let retained = fixture.old_file("retained.TEMP", 11);
         fixture.old_file("document.txt", 31);
-        fs::write(fixture.0.join("recent.tmp"), [1; 7]).unwrap();
+        fixture.file("recent.tmp", 7);
         fs::create_dir(fixture.0.join("directory.tmp")).unwrap();
+        #[cfg(windows)]
+        platform::set_fixture_owner(&fixture.0.join("directory.tmp")).unwrap();
         fixture.old_file("zero.tmp", 0);
         let target = fixture.target();
         let cancelled = AtomicBool::new(false);
@@ -665,6 +681,35 @@ mod platform {
         )
     }
 
+    /// Elevated Windows runners can assign new objects to the Administrators
+    /// group. Fixture ownership must match the production per-user policy.
+    #[cfg(test)]
+    pub fn set_fixture_owner(path: &Path) -> io::Result<()> {
+        use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
+
+        let file = OpenOptions::new()
+            .access_mode(WRITE_OWNER | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let mut owner = current_sid()?;
+        let status = unsafe {
+            SetSecurityInfo(
+                handle(&file),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                owner.as_mut_ptr().cast(),
+                null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    }
+
     fn owned_by(file: &File, expected: &[u8]) -> io::Result<bool> {
         let mut owner = null_mut();
         let mut descriptor = null_mut();
@@ -888,7 +933,6 @@ mod platform {
         {
             return Err(io::Error::last_os_error());
         }
-        retained.push(recovery_path);
         let matches = open_regular_at(quarantine.directory.as_raw_fd(), moved_name)
             .and_then(|file| file.map_or(Ok(None), |file| identity(&file)))
             .is_ok_and(|identity| identity == Some(entry.identity));
@@ -899,25 +943,33 @@ mod platform {
                 entry.root.directory.as_raw_fd(),
                 &name,
             ) {
-                retained.pop();
                 return Err(changed());
             }
-            refresh_recovery_path(&quarantine, retained);
-            return Err(io::Error::other(format!(
+            let path = quarantine
+                .path()
+                .map(|p| p.join("selected"))
+                .unwrap_or(recovery_path);
+            let error = io::Error::other(format!(
                 "File changed during cleanup and was kept at {}",
-                retained.last().unwrap().display()
-            )));
+                path.display()
+            ));
+            retained.push(path);
+            return Err(error);
         }
         if unsafe { libc::unlinkat(quarantine.directory.as_raw_fd(), moved_name.as_ptr(), 0) } != 0
         {
-            refresh_recovery_path(&quarantine, retained);
-            return Err(io::Error::other(format!(
-                "Removal failed; file was kept at {} — {}",
-                retained.last().unwrap().display(),
-                io::Error::last_os_error()
-            )));
+            let cause = io::Error::last_os_error();
+            let path = quarantine
+                .path()
+                .map(|p| p.join("selected"))
+                .unwrap_or(recovery_path);
+            let error = io::Error::other(format!(
+                "Removal failed. File kept at {} — {cause}",
+                path.display()
+            ));
+            retained.push(path);
+            return Err(error);
         }
-        retained.pop();
         Ok(())
     }
 
@@ -925,14 +977,6 @@ mod platform {
         let original = root.directory.metadata()?;
         let current = std::fs::symlink_metadata(&root.path)?;
         Ok(current.is_dir() && current.dev() == original.dev() && current.ino() == original.ino())
-    }
-
-    fn refresh_recovery_path(quarantine: &Quarantine, retained: &mut [PathBuf]) {
-        if let Ok(path) = quarantine.path() {
-            if let Some(last) = retained.last_mut() {
-                *last = path.join("selected");
-            }
-        }
     }
 
     #[cfg(target_os = "linux")]

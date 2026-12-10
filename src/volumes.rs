@@ -1,11 +1,27 @@
 //! Fast discovery of local drive roots and mounted storage.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capacity {
+    pub total: u64,
+    pub free: u64,
+}
+
+impl Capacity {
+    fn new(total: u64, free: u64) -> Option<Self> {
+        (total > 0).then_some(Self {
+            total,
+            free: free.min(total),
+        })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Volume {
     pub label: String,
     pub path: PathBuf,
+    pub capacity: Option<Capacity>,
 }
 
 #[cfg(windows)]
@@ -29,9 +45,31 @@ pub fn list() -> Vec<Volume> {
             matches!(drive_type, 2 | 3 | 5 | 6).then(|| Volume {
                 label: format!("{}:", letter as char),
                 path: PathBuf::from(format!("{}:\\", letter as char)),
+                capacity: None,
             })
         })
         .collect()
+}
+
+/// Optional statistics for local storage. Call on a worker after publishing roots.
+#[cfg(windows)]
+pub fn capacity(path: &Path) -> Option<Capacity> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
+
+    let root: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0;
+    let mut total = 0;
+    // SAFETY: root is NUL-terminated and the output pointers are writable.
+    // DRIVE_FIXED avoids touching disconnected network or removable media.
+    unsafe {
+        if GetDriveTypeW(root.as_ptr()) != 3
+            || GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) == 0
+        {
+            return None;
+        }
+    }
+    Capacity::new(total, free)
 }
 
 #[cfg(target_os = "linux")]
@@ -127,9 +165,69 @@ fn linux_mounts(mounts: &[u8]) -> Vec<Volume> {
         volumes.push(Volume {
             label: path.to_string_lossy().into_owned(),
             path,
+            capacity: None,
         });
     }
     volumes
+}
+
+#[cfg(target_os = "linux")]
+pub fn capacity(path: &Path) -> Option<Capacity> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mounts = std::fs::read("/proc/self/mountinfo").ok()?;
+    if !local_linux_mount(&mounts, path) {
+        return None;
+    }
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut statistics = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: path is NUL-terminated and statistics points to writable storage.
+    if unsafe { libc::statvfs(path.as_ptr(), statistics.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statvfs returned success and initialized the output structure.
+    let statistics = unsafe { statistics.assume_init() };
+    Capacity::new(
+        statistics.f_blocks.checked_mul(statistics.f_frsize)?,
+        statistics.f_bavail.checked_mul(statistics.f_frsize)?,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn local_linux_mount(mounts: &[u8], path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    mounts.split(|byte| *byte == b'\n').any(|line| {
+        let fields: Vec<_> = line.split(|byte| *byte == b' ').collect();
+        let Some(separator) = fields.iter().position(|field| *field == b"-") else {
+            return false;
+        };
+        if separator < 6
+            || fields.len() <= separator + 2
+            || unescape_mount(fields[4]) != path.as_os_str().as_bytes()
+        {
+            return false;
+        }
+        let filesystem = fields[separator + 1];
+        let source = fields[separator + 2];
+        filesystem == b"zfs"
+            || (source.starts_with(b"/dev/")
+                && matches!(
+                    filesystem,
+                    b"ext2"
+                        | b"ext3"
+                        | b"ext4"
+                        | b"xfs"
+                        | b"btrfs"
+                        | b"f2fs"
+                        | b"vfat"
+                        | b"exfat"
+                        | b"ntfs"
+                        | b"ntfs3"
+                        | b"hfsplus"
+                ))
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -159,37 +257,79 @@ fn unescape_mount(value: &[u8]) -> Vec<u8> {
 
 #[cfg(target_os = "macos")]
 pub fn list() -> Vec<Volume> {
-    use std::os::unix::fs::MetadataExt;
-
     let mut volumes = vec![root_volume()];
-    let data = PathBuf::from("/System/Volumes/Data");
-    if data.is_dir() {
-        volumes.push(Volume {
-            label: "Data volume".into(),
-            path: data,
-        });
-    }
-    let mount_directory_device = std::fs::metadata("/Volumes")
-        .map(|metadata| metadata.dev())
-        .ok();
-    if let Ok(entries) = std::fs::read_dir("/Volumes") {
-        let mut mounted: Vec<_> = entries
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .filter(|entry| {
-                entry
-                    .metadata()
-                    .is_ok_and(|metadata| Some(metadata.dev()) != mount_directory_device)
-            })
-            .map(|entry| Volume {
-                label: entry.file_name().to_string_lossy().into_owned(),
-                path: entry.path(),
-            })
-            .collect();
-        mounted.sort_by(|left, right| left.path.cmp(&right.path));
-        volumes.extend(mounted);
+    for (path, capacity) in cached_macos_mounts() {
+        if path == Path::new("/") {
+            volumes[0].capacity = capacity;
+        } else if path == Path::new("/System/Volumes/Data")
+            || path.parent() == Some(Path::new("/Volumes"))
+        {
+            volumes.push(Volume {
+                label: if path == Path::new("/System/Volumes/Data") {
+                    "Data volume".into()
+                } else {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned()
+                },
+                path,
+                capacity,
+            });
+        }
     }
     volumes
+}
+
+#[cfg(target_os = "macos")]
+pub fn capacity(path: &Path) -> Option<Capacity> {
+    cached_macos_mounts()
+        .into_iter()
+        .find(|(mount, _)| mount == path)
+        .and_then(|(_, capacity)| capacity)
+}
+
+#[cfg(target_os = "macos")]
+fn cached_macos_mounts() -> Vec<(PathBuf, Option<Capacity>)> {
+    use std::ffi::{CStr, OsString};
+    use std::os::unix::ffi::OsStringExt;
+    use std::sync::Mutex;
+
+    // getmntinfo uses shared storage, so copy its records while holding the lock.
+    static MOUNTS: Mutex<()> = Mutex::new(());
+    let _guard = MOUNTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut mounts = std::ptr::null_mut();
+    // SAFETY: mounts receives the library-owned array. MNT_NOWAIT requests cached
+    // statistics and does not refresh potentially slow or disconnected volumes.
+    let count = unsafe { libc::getmntinfo(&mut mounts, libc::MNT_NOWAIT) };
+    if count <= 0 || mounts.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: getmntinfo returned count initialized records, valid until its next call.
+    unsafe { std::slice::from_raw_parts(mounts, count as usize) }
+        .iter()
+        .map(|mount| {
+            // SAFETY: f_mntonname is a NUL-terminated mount path in each successful record.
+            let path = unsafe { CStr::from_ptr(mount.f_mntonname.as_ptr()) }.to_bytes();
+            let capacity = if mount.f_flags & libc::MNT_LOCAL as u32 != 0 {
+                mount
+                    .f_blocks
+                    .checked_mul(mount.f_bsize as u64)
+                    .zip(mount.f_bavail.checked_mul(mount.f_bsize as u64))
+                    .and_then(|(total, free)| Capacity::new(total, free))
+            } else {
+                None
+            };
+            (PathBuf::from(OsString::from_vec(path.to_vec())), capacity)
+        })
+        .collect()
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn capacity(_path: &Path) -> Option<Capacity> {
+    None
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -202,6 +342,7 @@ fn root_volume() -> Volume {
     Volume {
         label: "Filesystem /".into(),
         path: PathBuf::from("/"),
+        capacity: None,
     }
 }
 
@@ -243,6 +384,44 @@ mod tests {
         assert_eq!(
             linux_mounts(b"invalid\n1 2 - ext4\n")[0].path,
             PathBuf::from("/")
+        );
+    }
+
+    #[test]
+    fn capacity_queries_exclude_remote_and_virtual_mounts() {
+        let mounts = b"1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            2 1 0:2 / /mnt/network rw - nfs server:/share rw\n\
+            3 1 0:3 / /mnt/ssh rw - fuse.sshfs user@host:/ rw\n\
+            4 1 0:4 / /mnt/tmp rw - tmpfs tmpfs rw\n\
+            5 1 8:2 / /media/Big\\040Disk rw - exfat /dev/sdb1 rw\n";
+        assert!(local_linux_mount(mounts, Path::new("/")));
+        assert!(local_linux_mount(mounts, Path::new("/media/Big Disk")));
+        for path in ["/mnt/network", "/mnt/ssh", "/mnt/tmp", "/missing"] {
+            assert!(!local_linux_mount(mounts, Path::new(path)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_capacity_and_clamps_available_bytes() {
+        assert_eq!(Capacity::new(0, 0), None);
+        assert_eq!(
+            Capacity::new(100, 140),
+            Some(Capacity {
+                total: 100,
+                free: 100
+            })
+        );
+        assert_eq!(
+            Capacity::new(100, 30),
+            Some(Capacity {
+                total: 100,
+                free: 30
+            })
         );
     }
 }
