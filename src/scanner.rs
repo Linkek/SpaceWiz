@@ -712,11 +712,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_cycles_broken_links_and_non_utf8_names() {
-        use std::os::unix::ffi::OsStringExt;
+    fn symlink_cycles_and_broken_links_are_skipped() {
         use std::os::unix::fs::symlink;
         let fixture = Fixture::new();
-        fs::write(fixture.0.join(OsString::from_vec(vec![0xff])), [0; 5]).unwrap();
+        fs::write(fixture.0.join("caf\u{e9}.bin"), [0; 5]).unwrap();
         symlink(&fixture.0, fixture.0.join("cycle")).unwrap();
         symlink("missing", fixture.0.join("broken")).unwrap();
         let handle = ScanHandle::start(fixture.0.clone(), ScanOptions::default());
@@ -745,6 +744,26 @@ mod tests {
                 (0, 1)
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preserves_non_utf8_file_names() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let fixture = Fixture::new();
+        let name = OsString::from_vec(vec![b'a', 0xff]);
+        let path = fixture.0.join(&name);
+        fs::write(&path, [0; 5]).unwrap();
+        let handle = ScanHandle::start(fixture.0.clone(), ScanOptions::default());
+        handle.wait();
+
+        let progress = handle.progress();
+        assert_eq!((progress.files, progress.bytes, progress.errors), (1, 5, 0));
+        let tree = handle.tree.read().unwrap();
+        let id = tree.nodes[0].children[0];
+        assert_eq!(tree.nodes[id].name, name);
+        assert_eq!(tree.path(id), path);
     }
 
     #[cfg(windows)]
