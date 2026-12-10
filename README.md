@@ -24,7 +24,7 @@ The Linux archive is built on Ubuntu 24.04. It needs a working OpenGL/EGL setup 
 ## Get started
 
 1. **Pick a starting point.** Choose **Drives → C:** for a whole Windows drive, select another mounted volume, or use **Open folder…** for a smaller scan. **Scan path…** also accepts a local or network path.
-2. **Click the big block.** Any click inside a folder block makes that folder fill the map. Its preview becomes the next level of clickable blocks. Click a file for its size, path, and file-manager actions.
+2. **Click the big block.** Large folder blocks preview files and subfolders several levels deep. Any click inside a folder block makes that folder fill the map and its immediate contents become clickable. Click a file for its size, path, and file-manager actions.
 3. **Go back or switch views.** Use **Up** or click a breadcrumb to return to a parent. **Map** and **List** each fill the workspace. The list includes entries with no area on the map, such as empty files, links, and skipped mount points.
 4. **Keep exploring while it scans.** Results update as files arrive. Use the filter to narrow the current folder. **Cancel** keeps the results collected so far, and the issues button shows unreadable paths.
 

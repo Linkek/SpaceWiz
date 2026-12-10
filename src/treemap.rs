@@ -24,7 +24,8 @@ struct Item {
 }
 
 /// Lay out positive weights in descending order. Input IDs are preserved.
-pub fn layout(items: &[(usize, u64)], bounds: Rect) -> Vec<Tile> {
+#[cfg(test)]
+fn layout(items: &[(usize, u64)], bounds: Rect) -> Vec<Tile> {
     layout_limited(items, bounds, usize::MAX)
 }
 
@@ -32,15 +33,24 @@ pub fn layout(items: &[(usize, u64)], bounds: Rect) -> Vec<Tile> {
 /// total. When necessary, the last tile combines all remaining small entries.
 /// A zero budget returns no tiles. IDs must differ from `REMAINDER_ID` when
 /// callers need to distinguish the combined tile.
+#[cfg(test)]
 pub fn layout_limited(items: &[(usize, u64)], bounds: Rect, max_tiles: usize) -> Vec<Tile> {
+    layout_iter_limited(items.iter().copied(), bounds, max_tiles)
+}
+
+pub fn layout_iter_limited(
+    items: impl IntoIterator<Item = (usize, u64)>,
+    bounds: Rect,
+    max_tiles: usize,
+) -> Vec<Tile> {
     if max_tiles == 0 || !bounds.is_finite() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
         return Vec::new();
     }
 
     let mut sorted: Vec<Item> = items
-        .iter()
+        .into_iter()
         .filter(|(_, bytes)| *bytes > 0)
-        .map(|&(id, bytes)| Item {
+        .map(|(id, bytes)| Item {
             id,
             bytes,
             items: 1,

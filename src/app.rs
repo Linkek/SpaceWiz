@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Stroke, Vec2};
 
-use crate::scanner::{NodeKind, ScanHandle, ScanOptions};
+use crate::scanner::{NodeKind, ScanHandle, ScanOptions, ScanTree};
 use crate::treemap::{self, REMAINDER_ID};
 use crate::volumes::{self, Volume};
 
@@ -36,6 +36,18 @@ struct MapRegion {
     target: MapTarget,
 }
 
+struct MapLayout {
+    bounds: egui::Rect,
+    tiles: Vec<treemap::Tile>,
+    previews: HashMap<usize, Vec<PreviewTile>>,
+}
+
+struct PreviewTile {
+    bounds: egui::Rect,
+    label: String,
+    color: Color32,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum MapAction {
     Enter(usize),
@@ -58,7 +70,6 @@ fn map_action(entry: &Entry) -> MapAction {
 #[derive(Default)]
 struct View {
     entries: Vec<Entry>,
-    nested: HashMap<usize, Vec<Entry>>,
     crumbs: Vec<(usize, String)>,
     bytes: u64,
     files: u64,
@@ -90,7 +101,7 @@ pub struct SpaceWizApp {
     show_errors: bool,
     show_map: bool,
     recent: Vec<PathBuf>,
-    map_cache: Option<(egui::Rect, Vec<treemap::Tile>)>,
+    map_cache: Option<MapLayout>,
     map_context_entry: Option<Entry>,
     volumes: Vec<Volume>,
     volume_discovery: Option<Receiver<Vec<Volume>>>,
@@ -256,20 +267,6 @@ impl SpaceWizApp {
             }
         };
         let entries: Vec<Entry> = folder.children.iter().map(|&id| make_entry(id)).collect();
-        let mut nested = HashMap::new();
-        let mut budget = 2000;
-        for entry in entries.iter().take(80) {
-            if entry.kind != NodeKind::Directory || budget == 0 {
-                continue;
-            }
-            let children = &tree.nodes[entry.id].children;
-            if children.len() > budget {
-                continue;
-            }
-            let items: Vec<Entry> = children.iter().map(|&id| make_entry(id)).collect();
-            budget -= items.len();
-            nested.insert(entry.id, items);
-        }
         let mut crumbs = Vec::new();
         let mut ancestor = Some(self.current);
         while let Some(id) = ancestor {
@@ -280,7 +277,6 @@ impl SpaceWizApp {
         crumbs.reverse();
         self.view = View {
             entries,
-            nested,
             crumbs,
             bytes: folder.bytes,
             files: folder.files,
@@ -293,9 +289,6 @@ impl SpaceWizApp {
         };
         drop(tree);
         sort_entries(&mut self.view.entries);
-        for entries in self.view.nested.values_mut() {
-            sort_entries(entries);
-        }
         self.apply_filter();
         self.last_refresh = Instant::now();
     }
@@ -700,22 +693,56 @@ impl SpaceWizApp {
         }
     }
 
+    fn build_map_layout(&self, bounds: egui::Rect) -> MapLayout {
+        let weights = self
+            .filtered
+            .iter()
+            .map(|&index| (index, self.view.entries[index].bytes));
+        let tiles = treemap::layout_iter_limited(weights, bounds.shrink(4.0), 700);
+        let mut previews = HashMap::new();
+        if let Some(scan) = &self.scan
+            && let Ok(tree) = scan.tree.read()
+        {
+            let mut remaining = 900;
+            for tile in &tiles {
+                if remaining == 0 {
+                    break;
+                }
+                let Some(entry) = self.view.entries.get(tile.id) else {
+                    continue;
+                };
+                if entry.kind != NodeKind::Directory {
+                    continue;
+                }
+                let bounds = preview_bounds(tile.rect.shrink(2.0), 39.0);
+                let mut items = Vec::new();
+                let budget = remaining.min(96);
+                let mut left = budget;
+                collect_previews(&tree, entry.id, bounds, 3, &mut left, &mut items);
+                if !items.is_empty() {
+                    previews.insert(tile.id, items);
+                }
+                remaining -= budget - left;
+            }
+        }
+        MapLayout {
+            bounds,
+            tiles,
+            previews,
+        }
+    }
+
     fn map(&mut self, ui: &mut egui::Ui, rect: egui::Rect, ctx: &egui::Context) {
         ui.painter().rect_filled(rect, 8.0, PANEL);
         if self
             .map_cache
             .as_ref()
-            .is_none_or(|(bounds, _)| *bounds != rect)
+            .is_none_or(|layout| layout.bounds != rect)
         {
-            let items: Vec<_> = self
-                .filtered
-                .iter()
-                .map(|&index| (index, self.view.entries[index].bytes))
-                .collect();
-            self.map_cache = Some((rect, treemap::layout_limited(&items, rect.shrink(4.0), 700)));
+            self.map_cache = Some(self.build_map_layout(rect));
         }
-        let tiles = &self.map_cache.as_ref().unwrap().1;
-        if tiles.is_empty() {
+        let layout = self.map_cache.as_ref().unwrap();
+        if layout.tiles.is_empty() {
             let scanning = !self.last_progress.is_some_and(|progress| progress.finished);
             let text = if !self.filter.is_empty() {
                 "No matching items with a non-zero size"
@@ -734,7 +761,7 @@ impl SpaceWizApp {
             return;
         }
         let mut regions = Vec::new();
-        for tile in tiles {
+        for tile in &layout.tiles {
             let tile_rect = tile.rect.shrink(2.0);
             if tile_rect.width() < 1.0 || tile_rect.height() < 1.0 {
                 continue;
@@ -761,7 +788,7 @@ impl SpaceWizApp {
             let Some(entry) = self.view.entries.get(tile.id) else {
                 continue;
             };
-            let color = entry_color(entry);
+            let color = entry_color(&entry.name, entry.kind);
             let selected = self.selected == Some(entry.id);
             paint_tile(
                 ui,
@@ -776,36 +803,11 @@ impl SpaceWizApp {
                 rect: tile_rect,
                 target: MapTarget::Entry(entry.clone()),
             });
-            if let Some(nested) = self.view.nested.get(&entry.id) {
-                let bounds = egui::Rect::from_min_max(
-                    tile_rect.min + Vec2::new(5.0, 43.0),
-                    tile_rect.max - Vec2::splat(5.0),
-                );
-                if bounds.width() > 45.0 && bounds.height() > 25.0 {
-                    let weights: Vec<_> =
-                        nested.iter().map(|entry| (entry.id, entry.bytes)).collect();
-                    let nested_tiles = if weights.len() <= 32 {
-                        treemap::layout(&weights, bounds)
-                    } else {
-                        treemap::layout_limited(&weights, bounds, 32)
-                    };
-                    for child in nested_tiles {
-                        let subrect = child.rect.shrink(1.5);
-                        if subrect.width() < 2.0 || subrect.height() < 2.0 {
-                            continue;
-                        }
-                        let child_entry = nested.iter().find(|entry| entry.id == child.id);
-                        let child_color = child_entry
-                            .map(entry_color)
-                            .unwrap_or(color)
-                            .gamma_multiply(0.75);
-                        ui.painter().rect_filled(subrect, 2.0, child_color);
-                        if subrect.width() > 65.0 && subrect.height() > 21.0 {
-                            let label = child_entry
-                                .map(|entry| entry.name.as_str())
-                                .unwrap_or("Other items");
-                            clipped_text(ui, subrect.shrink(5.0), label, 11.0, Color32::WHITE);
-                        }
+            if let Some(previews) = layout.previews.get(&tile.id) {
+                for preview in previews {
+                    ui.painter().rect_filled(preview.bounds, 2.0, preview.color);
+                    if preview.bounds.width() >= 37.0 && preview.bounds.height() >= 16.0 {
+                        clipped_text(ui, preview.bounds.shrink(4.0), &preview.label, 11.0, TEXT);
                     }
                 }
             }
@@ -846,7 +848,7 @@ impl SpaceWizApp {
                 }
                 MapTarget::Group { bytes, items } => {
                     response.clone().on_hover_text(format!(
-                        "{} smaller entries · {}\nAll entries are available in the list below.",
+                        "{} smaller entries · {}\nSwitch to List to see every entry.",
                         format_count(*items as u64),
                         format_bytes(*bytes)
                     ));
@@ -957,7 +959,7 @@ impl SpaceWizApp {
                         } else {
                             5.0
                         },
-                        entry_color(entry),
+                        entry_color(&entry.name, entry.kind),
                     );
                     let name_rect = egui::Rect::from_min_max(
                         rect.min + Vec2::new(30.0, 7.0),
@@ -1181,11 +1183,75 @@ fn paint_tile(
     }
 }
 
-fn entry_color(entry: &Entry) -> Color32 {
-    if entry.kind == NodeKind::Symlink {
+fn preview_bounds(tile: egui::Rect, header: f32) -> egui::Rect {
+    egui::Rect::from_min_max(
+        tile.min + Vec2::new(4.0, header),
+        tile.max - Vec2::splat(4.0),
+    )
+}
+
+fn collect_previews(
+    tree: &ScanTree,
+    folder: usize,
+    bounds: egui::Rect,
+    depth: usize,
+    budget: &mut usize,
+    output: &mut Vec<PreviewTile>,
+) {
+    if depth == 0 || *budget == 0 || bounds.width() < 42.0 || bounds.height() < 22.0 {
+        return;
+    }
+
+    let weights = tree.nodes[folder]
+        .children
+        .iter()
+        .map(|&id| (id, tree.nodes[id].bytes));
+    let slots = ((bounds.area() / 1550.0) as usize)
+        .clamp(2, 18)
+        .min(*budget);
+    let tiles = treemap::layout_iter_limited(weights, bounds, slots);
+    // Reserve room for siblings before exploring another level.
+    *budget -= tiles.len();
+    for tile in tiles {
+        let bounds = tile.rect.shrink(1.0);
+        if bounds.width() < 2.0 || bounds.height() < 2.0 {
+            continue;
+        }
+        if tile.id == REMAINDER_ID {
+            output.push(PreviewTile {
+                bounds,
+                label: format!("+{} more", format_count(tile.items as u64)),
+                color: SURFACE,
+            });
+            continue;
+        }
+        let node = &tree.nodes[tile.id];
+        let label = node.name.to_string_lossy().into_owned();
+        let color =
+            entry_color(&label, node.kind).gamma_multiply(if node.is_dir() { 0.72 } else { 0.9 });
+        output.push(PreviewTile {
+            bounds,
+            label,
+            color,
+        });
+        if node.is_dir() {
+            collect_previews(
+                tree,
+                tile.id,
+                preview_bounds(bounds, 20.0),
+                depth - 1,
+                budget,
+                output,
+            );
+        }
+    }
+}
+
+fn entry_color(name: &str, kind: NodeKind) -> Color32 {
+    if kind == NodeKind::Symlink {
         return Color32::from_rgb(168, 139, 206);
     }
-    let extension = Path::new(&entry.name)
+    let extension = Path::new(name)
         .extension()
         .unwrap_or_default()
         .to_string_lossy()
@@ -1208,7 +1274,7 @@ fn entry_color(entry: &Entry) -> Color32 {
                 Color32::from_rgb(156, 112, 103),
                 Color32::from_rgb(77, 142, 117),
             ];
-            let hash = entry.name.bytes().fold(0usize, |hash, byte| {
+            let hash = name.bytes().fold(0usize, |hash, byte| {
                 hash.wrapping_mul(31).wrapping_add(byte as usize)
             });
             colors[hash % colors.len()]
@@ -1417,7 +1483,7 @@ mod map_interaction_tests {
         };
         let click_center = |app: &mut SpaceWizApp, time| {
             draw(app, time, Vec::new());
-            let map = app.map_cache.as_ref().unwrap().0;
+            let map = app.map_cache.as_ref().unwrap().bounds;
             assert!(map.height() > 500.0);
             let pos = map.center();
             for (offset, pressed) in [(0.01, true), (0.02, false)] {
@@ -1445,6 +1511,21 @@ mod map_interaction_tests {
                 .unwrap()
                 .path(app.current)
         };
+
+        draw(&mut app, 0.5, Vec::new());
+        let previews = &app.map_cache.as_ref().unwrap().previews;
+        assert!(
+            previews
+                .values()
+                .flatten()
+                .any(|tile| tile.label == "Inner")
+        );
+        assert!(
+            previews
+                .values()
+                .flatten()
+                .any(|tile| tile.label == "file.bin")
+        );
 
         click_center(&mut app, 1.0);
         assert_eq!(location(&app), outer);
