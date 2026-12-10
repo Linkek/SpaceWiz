@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SpaceWiz
+Comment=Explore disk usage and review old temporary files
+Exec=spacewiz
+Icon=org.spacewiz.SpaceWiz
+Terminal=false
+Categories=Utility;FileTools;

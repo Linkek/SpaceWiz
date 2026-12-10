@@ -3,8 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use crate::file_manager::reveal;
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Stroke, Vec2};
 
+use crate::cleaner_ui::CleanerUi;
+use crate::icons::{self, Icon};
 use crate::scanner::{NodeKind, ScanHandle, ScanOptions, ScanTree};
 use crate::treemap::{self, REMAINDER_ID};
 use crate::volumes::{self, Volume};
@@ -46,6 +49,8 @@ struct PreviewTile {
     bounds: egui::Rect,
     label: String,
     color: Color32,
+    kind: NodeKind,
+    bytes: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,6 +91,51 @@ struct ViewProgress {
     finished: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Workspace {
+    #[default]
+    Explorer,
+    Cleaner,
+}
+
+struct Navigation {
+    locations: Vec<usize>,
+    cursor: usize,
+}
+
+impl Default for Navigation {
+    fn default() -> Self {
+        Self {
+            locations: vec![0],
+            cursor: 0,
+        }
+    }
+}
+
+impl Navigation {
+    fn visit(&mut self, id: usize) {
+        if self.locations[self.cursor] == id {
+            return;
+        }
+        self.locations.truncate(self.cursor + 1);
+        self.locations.push(id);
+        self.cursor += 1;
+    }
+
+    fn back(&mut self) -> Option<usize> {
+        self.cursor = self.cursor.checked_sub(1)?;
+        Some(self.locations[self.cursor])
+    }
+
+    fn forward(&mut self) -> Option<usize> {
+        if self.cursor + 1 >= self.locations.len() {
+            return None;
+        }
+        self.cursor += 1;
+        Some(self.locations[self.cursor])
+    }
+}
+
 pub struct SpaceWizApp {
     scan: Option<ScanHandle>,
     path_input: String,
@@ -105,6 +155,13 @@ pub struct SpaceWizApp {
     map_context_entry: Option<Entry>,
     volumes: Vec<Volume>,
     volume_discovery: Option<Receiver<Vec<Volume>>>,
+    workspace: Workspace,
+    cleaner: CleanerUi,
+    navigation: Navigation,
+    show_scan_dialog: bool,
+    focus_filter: bool,
+    reveal_result: Option<Receiver<Result<(), String>>>,
+    finder: crate::finder::Finder,
 }
 
 impl SpaceWizApp {
@@ -123,6 +180,9 @@ impl SpaceWizApp {
         style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
         style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(43, 55, 66);
         style.visuals.widgets.active.bg_fill = Color32::from_rgb(49, 72, 72);
+        style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(7);
+        style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(7);
+        style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(7);
         style.spacing.item_spacing = Vec2::new(9.0, 9.0);
         style.spacing.button_padding = Vec2::new(12.0, 8.0);
         style
@@ -154,6 +214,13 @@ impl SpaceWizApp {
             map_context_entry: None,
             volumes: Vec::new(),
             volume_discovery: None,
+            workspace: Workspace::Explorer,
+            cleaner: CleanerUi::default(),
+            navigation: Navigation::default(),
+            show_scan_dialog: false,
+            focus_filter: false,
+            reveal_result: None,
+            finder: crate::finder::Finder::default(),
         };
         app.discover_volumes(ctx);
         if let Some((path, scan)) = initial_scan {
@@ -223,6 +290,10 @@ impl SpaceWizApp {
         self.recent.insert(0, path.clone());
         self.recent.truncate(5);
         self.current = 0;
+        self.navigation = Navigation::default();
+        self.finder = crate::finder::Finder::default();
+        self.workspace = Workspace::Explorer;
+        self.show_scan_dialog = false;
         self.selected = None;
         self.filter.clear();
         self.view = View::default();
@@ -307,10 +378,52 @@ impl SpaceWizApp {
     }
 
     fn enter(&mut self, id: usize) {
+        self.navigation.visit(id);
+        self.navigate_to(id);
+    }
+
+    fn navigate_to(&mut self, id: usize) {
         self.current = id;
         self.selected = None;
         self.filter.clear();
+        self.map_context_entry = None;
         self.refresh_view();
+    }
+
+    fn go_back(&mut self) {
+        if let Some(id) = self.navigation.back() {
+            self.navigate_to(id);
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(id) = self.navigation.forward() {
+            self.navigate_to(id);
+        }
+    }
+
+    fn jump_to_result(&mut self, id: usize) {
+        let target = self.scan.as_ref().and_then(|scan| {
+            let tree = scan.tree.read().ok()?;
+            let node = tree.nodes.get(id)?;
+            Some((
+                node.kind,
+                node.parent,
+                node.name.to_string_lossy().into_owned(),
+            ))
+        });
+        let Some((kind, parent, name)) = target else {
+            return;
+        };
+        if kind == NodeKind::Directory {
+            self.enter(id);
+        } else {
+            self.enter(parent.unwrap_or(0));
+            self.show_map = false;
+            self.filter = name;
+            self.apply_filter();
+            self.selected = Some(id);
+        }
     }
 
     fn up(&mut self) {
@@ -337,139 +450,118 @@ impl SpaceWizApp {
         ))
     }
 
-    fn command_bar(&mut self, root_ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn command_bar(&mut self, root_ui: &mut egui::Ui, _ctx: &egui::Context) {
         egui::Panel::top("commands")
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(20, 10)),
+                    .inner_margin(egui::Margin::symmetric(20, 12)),
             )
             .show_inside(root_ui, |ui| {
                 ui.horizontal(|ui| {
-                    let (logo, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                    let painter = ui.painter();
-                    painter.rect_filled(logo, 5.0, ACCENT);
-                    for (offset, size) in [
-                        (Vec2::new(4.0, 4.0), Vec2::new(6.0, 14.0)),
-                        (Vec2::new(12.0, 4.0), Vec2::splat(6.0)),
-                        (Vec2::new(12.0, 12.0), Vec2::splat(6.0)),
-                    ] {
-                        painter.rect_filled(
-                            egui::Rect::from_min_size(logo.min + offset, size),
-                            1.5,
-                            BG,
-                        );
+                    icons::ui(ui, Icon::Brand, 27.0, ACCENT);
+                    if ui.available_width() > 540.0 {
+                        ui.label(RichText::new("SpaceWiz").size(21.0).strong());
+                        ui.add_space(22.0);
                     }
-                    ui.label(RichText::new("SpaceWiz").size(20.0).strong());
-                    ui.add_space(12.0);
-                    let shortcut = if cfg!(target_os = "macos") {
-                        "Cmd+O"
-                    } else {
-                        "Ctrl+O"
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Open folder…").color(BG).strong())
-                                .fill(ACCENT),
-                        )
-                        .on_hover_text(format!("Choose a folder ({shortcut})"))
-                        .clicked()
-                    {
-                        self.choose_folder(ctx);
+                    if tab_button(ui, self.workspace == Workspace::Explorer, "Explorer").clicked() {
+                        self.workspace = Workspace::Explorer;
                     }
-                    ui.menu_button("Drives", |ui| {
-                        ui.set_min_width(220.0);
-                        let mut selected = None;
-                        for volume in &self.volumes {
-                            if ui
-                                .button(&volume.label)
-                                .on_hover_text(volume.path.display().to_string())
-                                .clicked()
-                            {
-                                selected = Some(volume.path.clone());
-                            }
-                        }
-                        if let Some(path) = selected {
-                            self.start_scan(path);
-                            ui.close();
-                        }
-                        if self.volume_discovery.is_some() {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Finding drives…");
-                            });
-                        }
-                        ui.separator();
-                        if ui.button("Refresh drives").clicked() {
-                            self.discover_volumes(ctx);
-                        }
-                    });
-                    ui.menu_button("Scan path…", |ui| {
-                        ui.set_min_width(360.0);
-                        ui.label("Folder, drive root, or network path");
-                        let input = ui.add(
-                            egui::TextEdit::singleline(&mut self.path_input)
-                                .desired_width(360.0)
-                                .hint_text("Enter a location"),
-                        );
-                        let enter = input.lost_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                        let path = self.path_input.trim();
-                        let scan = ui
-                            .add_enabled(!path.is_empty(), egui::Button::new("Scan location"))
-                            .clicked();
-                        if !path.is_empty() && (enter || scan) {
-                            self.start_scan(PathBuf::from(path));
-                            ui.close();
-                        }
-                    });
-                    ui.menu_button("Locations", |ui| {
-                        ui.set_min_width(200.0);
-                        let mut location = None;
-                        if let Some(home) = home_dir()
-                            && ui.button("Home folder").clicked()
+                    if tab_button(ui, self.workspace == Workspace::Cleaner, "Cleaner").clicked() {
+                        self.workspace = Workspace::Cleaner;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("New scan").color(BG).strong())
+                                    .fill(ACCENT),
+                            )
+                            .on_hover_text(
+                                "Choose a drive, folder, or network path (Ctrl+O / Cmd+O)",
+                            )
+                            .clicked()
                         {
-                            location = Some(home);
+                            self.show_scan_dialog = true;
                         }
-                        if let Ok(path) = std::env::current_dir()
-                            && ui.button("Current folder").clicked()
+                        if self.workspace == Workspace::Explorer
+                            && self.scan.is_some()
+                            && ui
+                                .button("Find")
+                                .on_hover_text("Find any scanned file or folder (Ctrl+K / Cmd+K)")
+                                .clicked()
                         {
-                            location = Some(path);
-                        }
-                        if !self.recent.is_empty() {
-                            ui.separator();
-                            for path in &self.recent {
-                                let name = path
-                                    .file_name()
-                                    .unwrap_or(path.as_os_str())
-                                    .to_string_lossy();
-                                if ui
-                                    .button(name.as_ref())
-                                    .on_hover_text(path.display().to_string())
-                                    .clicked()
-                                {
-                                    location = Some(path.clone());
-                                }
-                            }
-                        }
-                        if let Some(path) = location {
-                            self.start_scan(path);
-                            ui.close();
+                            self.finder.open();
                         }
                     });
-                    if self.scan.is_some() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .button("Rescan")
-                                .on_hover_text("Rescan the starting location (F5)")
-                                .clicked()
-                            {
-                                self.rescan();
-                            }
-                        });
-                    }
                 });
             });
+    }
+
+    fn scan_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_scan_dialog {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Choose a location")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(510.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Drives and volumes").strong());
+                self.volume_buttons(ui);
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Choose a folder…").clicked() {
+                        self.choose_folder(ctx);
+                    }
+                    if let Some(home) = home_dir()
+                        && ui.button("Home folder").clicked()
+                    {
+                        self.start_scan(home);
+                    }
+                    if ui.small_button("Refresh drives").clicked() {
+                        self.discover_volumes(ctx);
+                    }
+                });
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Folder, drive root, or network path")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.path_input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Enter a location"),
+                );
+                let submit =
+                    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let valid = !self.path_input.trim().is_empty();
+                if ui
+                    .add_enabled(valid, egui::Button::new("Scan this location"))
+                    .clicked()
+                    || (valid && submit)
+                {
+                    self.start_scan(PathBuf::from(self.path_input.trim()));
+                }
+                if !self.recent.is_empty() {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("Recent locations").size(12.0).color(MUTED));
+                    let mut selected = None;
+                    for path in &self.recent {
+                        if ui.button(path.display().to_string()).clicked() {
+                            selected = Some(path.clone());
+                        }
+                    }
+                    if let Some(path) = selected {
+                        self.start_scan(path);
+                    }
+                }
+            });
+        self.show_scan_dialog &= open;
     }
 
     fn rescan(&mut self) {
@@ -483,26 +575,38 @@ impl SpaceWizApp {
     }
 
     fn inspector(&mut self, root_ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.selected.is_none() {
+        if self.selected.is_none() || self.workspace != Workspace::Explorer {
+            return;
+        }
+        if root_ui.available_width() < 980.0 {
+            let mut open = true;
+            egui::Window::new("Item details")
+                .open(&mut open)
+                .default_width(310.0)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    self.selection_panel(ui, ctx);
+                });
+            if !open {
+                self.selected = None;
+            }
             return;
         }
         egui::Panel::right("details")
-            .exact_size(255.0)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(16))
+            .default_size(272.0)
+            .size_range(230.0..=370.0)
+            .resizable(true)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(18))
             .show_inside(root_ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong("Item details");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("Close")
-                            .on_hover_text("Close item details (Esc)")
-                            .clicked()
-                        {
+                        if icons::button(ui, Icon::Close, "Close details (Esc)").clicked() {
                             self.selected = None;
                         }
                     });
                 });
+                ui.add_space(8.0);
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt("detail-body")
@@ -516,175 +620,291 @@ impl SpaceWizApp {
         let Some((entry, path)) = self.selected_entry() else {
             return;
         };
-        ui.add_space(5.0);
-        ui.label(RichText::new(&entry.name).size(16.0).strong());
-        ui.label(RichText::new(kind_label(entry.kind)).color(MUTED));
-        ui.add_space(8.0);
-        ui.label(RichText::new(format_bytes(entry.bytes)).size(29.0).strong());
-        if entry.kind == NodeKind::Directory {
-            ui.label(RichText::new(format!("{} files", format_count(entry.files))).color(MUTED));
-        }
-        ui.add_space(9.0);
-        ui.label(
-            RichText::new(path.display().to_string())
-                .size(11.0)
-                .color(MUTED),
+        ui.add_space(14.0);
+        icons::ui(
+            ui,
+            icons::for_entry(&entry.name, entry.kind),
+            34.0,
+            entry_color(&entry.name, entry.kind),
         );
-        ui.add_space(10.0);
+        ui.add_space(8.0);
+        ui.label(RichText::new(&entry.name).size(19.0).strong());
+        ui.label(RichText::new(icons::content_label(&entry.name, entry.kind)).color(MUTED));
+        ui.add_space(14.0);
+        ui.label(RichText::new(format_bytes(entry.bytes)).size(30.0).strong());
+        ui.label(RichText::new("Logical size").size(11.0).color(MUTED)).on_hover_text("File lengths are counted for each path. Compressed or sparse files may occupy less disk space.");
+        if entry.kind == NodeKind::Directory {
+            ui.label(RichText::new(file_count(entry.files)).color(MUTED));
+        }
+        ui.add_space(18.0);
         if entry.kind == NodeKind::Directory
             && entry.id != self.current
             && ui.button("Explore folder").clicked()
         {
             self.enter(entry.id);
         }
-        if entry.kind == NodeKind::MountPoint {
-            ui.label(
-                RichText::new("This mounted volume is available as a separate scan.")
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            if ui.button("Scan this volume").clicked() {
-                self.start_scan(path.clone());
-            }
+        if entry.kind == NodeKind::MountPoint && ui.button("Scan this volume").clicked() {
+            self.start_scan(path.clone());
         }
-        if ui.button("Show in file manager").clicked()
-            && let Err(error) = reveal(
-                &path,
-                matches!(entry.kind, NodeKind::Directory | NodeKind::MountPoint),
-            )
-        {
-            self.message = Some(error);
+        if ui.button("Show in file manager").clicked() {
+            self.show_in_manager(&path, entry.kind);
         }
         if ui.button("Copy path").clicked() {
             ctx.copy_text(path.to_string_lossy().into_owned());
         }
+        ui.add_space(18.0);
+        ui.label(RichText::new("Location").size(11.0).color(MUTED));
+        ui.label(RichText::new(path.display().to_string()).size(12.0));
+    }
+
+    fn show_in_manager(&mut self, path: &Path, kind: NodeKind) {
+        let (sender, receiver) = mpsc::channel();
+        self.reveal_result = Some(receiver);
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = sender.send(reveal(
+                &path,
+                matches!(kind, NodeKind::Directory | NodeKind::MountPoint),
+            ));
+        });
     }
 
     fn status_bar(&mut self, root_ui: &mut egui::Ui) {
-        egui::Panel::bottom("status")
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(20, 10)),
-            )
-            .show_inside(root_ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(scan) = &self.scan {
-                        let progress = scan.progress();
-                        let (label, color) = if progress.cancelled {
-                            ("Cancelled · partial results", MUTED)
-                        } else if progress.finished {
-                            ("Scan complete", ACCENT)
-                        } else {
-                            ("Scanning", ACCENT)
-                        };
-                        if !progress.finished {
-                            ui.spinner();
-                        }
-                        ui.label(RichText::new(label).color(color));
-                        ui.label(
-                            RichText::new(format!(
-                                "{} files  /  {} folders  /  {:.1}s",
-                                format_count(progress.files),
-                                format_count(progress.directories),
-                                progress.elapsed.as_secs_f64()
-                            ))
-                            .color(MUTED),
-                        );
-                        if progress.errors > 0
-                            && ui
-                                .button(
-                                    RichText::new(format!("{} issues", progress.errors))
-                                        .color(Color32::from_rgb(244, 186, 114)),
-                                )
-                                .clicked()
-                        {
-                            self.show_errors = true;
-                        }
-                        if progress.mounts > 0 {
-                            ui.label(RichText::new(format!("{} mounted volumes skipped", progress.mounts)).size(11.0).color(MUTED))
-                                .on_hover_text("Each scan stays on its starting filesystem. Select a mounted volume in the list to scan it separately.");
-                        }
-                        if !progress.finished && ui.small_button("Cancel").clicked() {
-                            scan.cancel();
-                        }
-                    } else {
-                        ui.label(RichText::new("Ready to explore").color(MUTED));
-                    }
-                    if let Some(message) = &self.message {
-                        ui.separator();
-                        ui.label(RichText::new(message).color(Color32::from_rgb(244, 186, 114)));
-                    }
-                });
+        if self.workspace == Workspace::Cleaner
+            && self.scan.as_ref().is_none_or(|scan| scan.is_finished())
+            && self.message.is_none()
+        {
+            return;
+        }
+        egui::Panel::bottom("status").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(20, 9))).show_inside(root_ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(scan) = &self.scan {
+                    let progress = scan.progress();
+                    if !progress.finished { ui.spinner(); }
+                    else { icons::ui(ui, if progress.cancelled { Icon::Stop } else { Icon::Check }, 14.0, if progress.cancelled { MUTED } else { ACCENT }); }
+                    ui.label(RichText::new(if progress.cancelled { "Stopped · partial results" } else if progress.finished { "Scan complete" } else { "Scanning" }).size(12.0));
+                    ui.label(RichText::new(format!("{} · {} · {:.1}s", file_count(progress.files), format_bytes(progress.bytes), progress.elapsed.as_secs_f64())).size(12.0).color(MUTED));
+                    if progress.errors > 0 && ui.small_button(format!("{} issues", progress.errors)).clicked() { self.show_errors = true; }
+                    if progress.mounts > 0 { ui.label(RichText::new(format!("{} volumes skipped", progress.mounts)).size(11.0).color(MUTED)).on_hover_text("Each scan stays on its starting filesystem. Choose a mounted volume for a separate scan."); }
+                    if !progress.finished && ui.small_button("Stop scan").clicked() { scan.cancel(); }
+                } else { ui.label(RichText::new("Ready").size(12.0).color(MUTED)); }
+                if let Some(message) = self.message.clone() {
+                    ui.separator();
+                    ui.label(RichText::new(message).size(12.0).color(Color32::from_rgb(244, 186, 114)));
+                    if ui.small_button("Dismiss").clicked() { self.message = None; }
+                }
             });
+        });
     }
 
     fn empty(&mut self, ui: &mut egui::Ui) {
-        let width = ui.available_width();
-        ui.add_space((ui.available_height() * 0.13).clamp(20.0, 96.0));
-        ui.horizontal(|ui| {
-            ui.add_space((width * 0.10).clamp(16.0, 100.0));
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Scan a drive or folder").size(38.0).strong());
-                ui.label(
-                    RichText::new("Choose a drive below to scan the entire volume.")
-                        .size(16.0)
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space((ui.available_height() * 0.13).clamp(18.0, 100.0));
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() * 0.10).clamp(8.0, 100.0));
+                ui.vertical(|ui| {
+                    icons::ui(ui, Icon::Drive, 46.0, ACCENT);
+                    ui.add_space(16.0);
+                    let heading_size = if ui.available_width() < 500.0 {
+                        30.0
+                    } else {
+                        42.0
+                    };
+                    ui.label(
+                        RichText::new("See where your space goes.")
+                            .size(heading_size)
+                            .strong(),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "Choose a drive to explore its files, or use New scan for a folder.",
+                        )
+                        .size(15.0)
                         .color(MUTED),
-                );
-                ui.add_space(22.0);
-                self.volume_buttons(ui);
+                    );
+                    ui.add_space(28.0);
+                    self.volume_buttons(ui);
+                    if !self.recent.is_empty() {
+                        ui.add_space(26.0);
+                        ui.label(RichText::new("Recent locations").size(12.0).color(MUTED));
+                        let mut selected = None;
+                        for path in &self.recent {
+                            if ui.button(path.display().to_string()).clicked() {
+                                selected = Some(path.clone());
+                            }
+                        }
+                        if let Some(path) = selected {
+                            self.start_scan(path);
+                        }
+                    }
+                });
             });
         });
     }
 
     fn content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal_wrapped(|ui| {
+        let current_name = self
+            .view
+            .crumbs
+            .last()
+            .map(|(_, name)| name.as_str())
+            .unwrap_or("Storage")
+            .to_owned();
+        let current_path = self
+            .scan
+            .as_ref()
+            .and_then(|scan| scan.tree.read().ok().map(|tree| tree.path(self.current)));
+        ui.horizontal(|ui| {
+            let can_back = self.navigation.cursor > 0;
             if ui
-                .add_enabled(self.current != 0, egui::Button::new("Up"))
-                .on_hover_text("Parent folder (Backspace)")
+                .add_enabled_ui(can_back, |ui| {
+                    icons::button(ui, Icon::Back, "Back (Alt+Left)")
+                })
+                .inner
+                .clicked()
+            {
+                self.go_back();
+            }
+            let can_forward = self.navigation.cursor + 1 < self.navigation.locations.len();
+            if ui
+                .add_enabled_ui(can_forward, |ui| {
+                    icons::button(ui, Icon::Forward, "Forward (Alt+Right)")
+                })
+                .inner
+                .clicked()
+            {
+                self.go_forward();
+            }
+            if ui
+                .add_enabled_ui(self.current != 0, |ui| {
+                    icons::button(ui, Icon::Up, "Parent folder (Backspace)")
+                })
+                .inner
                 .clicked()
             {
                 self.up();
             }
-            for (index, (id, name)) in self.view.crumbs.clone().iter().enumerate() {
-                if index > 0 {
-                    ui.label(RichText::new("/").color(MUTED));
-                }
-                if *id == self.current {
-                    ui.label(RichText::new(name).strong());
-                } else if ui
-                    .add(egui::Button::new(RichText::new(name).color(MUTED)).frame(false))
-                    .on_hover_text("Open this parent folder")
-                    .clicked()
-                {
-                    self.enter(*id);
-                }
+            ui.add_space(6.0);
+            let natural_width = ui
+                .painter()
+                .layout_no_wrap(current_name.clone(), FontId::proportional(25.0), TEXT)
+                .size()
+                .x
+                + 4.0;
+            let title_width = natural_width.min((ui.available_width() - 210.0).clamp(90.0, 420.0));
+            ui.add_sized(
+                [title_width, 34.0],
+                egui::Label::new(RichText::new(&current_name).size(25.0).strong()).truncate(),
+            )
+            .on_hover_text(
+                current_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            );
+            if ui.available_width() > 330.0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {}",
+                        format_bytes(self.view.bytes),
+                        file_count(self.view.files)
+                    ))
+                    .size(12.0)
+                    .color(MUTED),
+                );
             }
-        });
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.show_map, true, "Map")
-                .on_hover_text("Click a folder block to open it. Click a file for details.");
-            ui.selectable_value(&mut self.show_map, false, "List")
-                .on_hover_text("View all entries, including empty files, links and mounted volumes.");
-            ui.separator();
-            ui.label(RichText::new(format_bytes(self.view.bytes)).strong())
-                .on_hover_text("Logical file sizes count each path. Compressed or sparse files may occupy less space.");
-            ui.label(RichText::new(format!("{} files", format_count(self.view.files))).color(MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.filter.is_empty() && ui.small_button("Clear").clicked() {
-                    self.filter.clear();
-                    self.apply_filter();
-                }
-                let width = ui.available_width().clamp(100.0, 235.0);
-                let response = ui.add(egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Filter this folder…")
-                    .desired_width(width));
-                if response.changed() {
-                    self.apply_filter();
+                ui.menu_button("More", |ui| {
+                    if ui.button("Rescan starting location  F5").clicked() {
+                        self.rescan();
+                        ui.close();
+                    }
+                    if ui.button("Copy current folder path").clicked() {
+                        if let Some(path) = &current_path {
+                            ctx.copy_text(path.to_string_lossy().into_owned());
+                        }
+                        ui.close();
+                    }
+                });
+                if icons::button(ui, Icon::Open, "Show current folder in file manager").clicked()
+                    && let Some(path) = &current_path
+                {
+                    self.show_in_manager(path, NodeKind::Directory);
                 }
             });
         });
-        ui.add_space(5.0);
+        if self.view.crumbs.len() > 1 {
+            egui::ScrollArea::horizontal()
+                .id_salt("breadcrumbs")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (id, name) in self
+                            .view
+                            .crumbs
+                            .clone()
+                            .iter()
+                            .take(self.view.crumbs.len() - 1)
+                        {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(name).size(11.0).color(MUTED))
+                                        .frame(false),
+                                )
+                                .clicked()
+                            {
+                                self.enter(*id);
+                            }
+                            icons::ui(ui, Icon::ChevronRight, 11.0, MUTED);
+                        }
+                    });
+                });
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if tab_button(ui, self.show_map, "Map").clicked() {
+                self.show_map = true;
+            }
+            if tab_button(ui, !self.show_map, "List").clicked() {
+                self.show_map = false;
+            }
+            if ui.available_width() > 620.0 {
+                ui.label(
+                    RichText::new(if self.show_map {
+                        "Click a folder to expand"
+                    } else {
+                        "Double-click or press Enter to open a folder"
+                    })
+                    .size(11.0)
+                    .color(MUTED),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.filter.is_empty()
+                    && icons::button(ui, Icon::Close, "Clear filter").clicked()
+                {
+                    self.filter.clear();
+                    self.apply_filter();
+                }
+                let width = (ui.available_width() - 28.0).clamp(65.0, 265.0);
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .id_salt("folder_filter")
+                        .hint_text("Filter this folder")
+                        .desired_width(width),
+                );
+                if self.focus_filter {
+                    response.request_focus();
+                    self.focus_filter = false;
+                }
+                if response.changed() {
+                    self.apply_filter();
+                }
+                icons::ui(ui, Icon::Search, 16.0, MUTED);
+            });
+        });
+        ui.add_space(10.0);
         if self.show_map {
             let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
             self.map(ui, rect, ctx);
@@ -714,7 +934,8 @@ impl SpaceWizApp {
                 if entry.kind != NodeKind::Directory {
                     continue;
                 }
-                let bounds = preview_bounds(tile.rect.shrink(2.0), 39.0);
+                let tile_rect = tile.rect.shrink(2.0);
+                let bounds = preview_bounds(tile_rect, tile_typography(tile_rect, false).header);
                 let mut items = Vec::new();
                 let budget = remaining.min(96);
                 let mut left = budget;
@@ -733,7 +954,7 @@ impl SpaceWizApp {
     }
 
     fn map(&mut self, ui: &mut egui::Ui, rect: egui::Rect, ctx: &egui::Context) {
-        ui.painter().rect_filled(rect, 8.0, PANEL);
+        ui.painter().rect_filled(rect, 8.0, BG);
         if self
             .map_cache
             .as_ref()
@@ -805,10 +1026,7 @@ impl SpaceWizApp {
             });
             if let Some(previews) = layout.previews.get(&tile.id) {
                 for preview in previews {
-                    ui.painter().rect_filled(preview.bounds, 2.0, preview.color);
-                    if preview.bounds.width() >= 37.0 && preview.bounds.height() >= 16.0 {
-                        clipped_text(ui, preview.bounds.shrink(4.0), &preview.label, 11.0, TEXT);
-                    }
+                    paint_preview(ui, preview);
                 }
             }
         }
@@ -825,7 +1043,7 @@ impl SpaceWizApp {
                     ui.painter().rect_stroke(
                         region.rect,
                         3.0,
-                        Stroke::new(2.0_f32, Color32::WHITE),
+                        Stroke::new(1.5_f32, ACCENT),
                         egui::StrokeKind::Inside,
                     );
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -834,7 +1052,7 @@ impl SpaceWizApp {
                         ui.label(format!(
                             "{} · {}",
                             format_bytes(entry.bytes),
-                            kind_label(entry.kind)
+                            crate::icons::content_label(&entry.name, entry.kind)
                         ));
                         if entry.kind == NodeKind::Directory {
                             ui.label(format!(
@@ -856,6 +1074,7 @@ impl SpaceWizApp {
             }
         }
         let mut action = None;
+        let mut reveal_target = None;
         if response.clicked()
             && let Some(MapRegion {
                 target: MapTarget::Entry(entry),
@@ -881,6 +1100,14 @@ impl SpaceWizApp {
                     action = Some(MapAction::Select(entry.id));
                     ui.close();
                 }
+                if ui.button("Show in file manager").clicked() {
+                    if let Some(scan) = &self.scan
+                        && let Ok(tree) = scan.tree.read()
+                    {
+                        reveal_target = Some((tree.path(entry.id), entry.kind));
+                    }
+                    ui.close();
+                }
                 if ui.button("Copy path").clicked() {
                     if let Some(scan) = &self.scan
                         && let Ok(tree) = scan.tree.read()
@@ -896,37 +1123,101 @@ impl SpaceWizApp {
             Some(MapAction::Select(id)) => self.selected = Some(id),
             None => {}
         }
+        if let Some((path, kind)) = reveal_target {
+            self.show_in_manager(&path, kind);
+        }
     }
 
     fn file_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let (header, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
-        let size_x = header.max.x - 252.0;
-        let share_x = header.max.x - 148.0;
-        let type_x = header.max.x - 76.0;
-        for (x, label) in [
-            (header.min.x + 30.0, "NAME"),
-            (size_x, "SIZE"),
-            (share_x, "SHARE"),
-            (type_x, "TYPE"),
-        ] {
+        let mut keyboard_selection = None;
+        if !self.filtered.is_empty()
+            && !ctx.egui_wants_keyboard_input()
+            && !self.finder.is_open()
+            && !self.show_scan_dialog
+        {
+            let selected_row = self.selected.and_then(|id| {
+                self.filtered
+                    .iter()
+                    .position(|&index| self.view.entries[index].id == id)
+            });
+            keyboard_selection = ctx.input(|input| {
+                if input.key_pressed(egui::Key::Home) {
+                    Some(0)
+                } else if input.key_pressed(egui::Key::End) {
+                    Some(self.filtered.len() - 1)
+                } else if input.key_pressed(egui::Key::ArrowDown) {
+                    Some(selected_row.map_or(0, |row| (row + 1).min(self.filtered.len() - 1)))
+                } else if input.key_pressed(egui::Key::ArrowUp) {
+                    Some(selected_row.unwrap_or(0).saturating_sub(1))
+                } else {
+                    None
+                }
+            });
+            if let Some(row) = keyboard_selection {
+                self.selected = Some(self.view.entries[self.filtered[row]].id);
+            }
+            if ctx.input(|input| input.key_pressed(egui::Key::Enter))
+                && let Some(id) = self.selected
+                && self
+                    .view
+                    .entries
+                    .iter()
+                    .any(|entry| entry.id == id && entry.kind == NodeKind::Directory)
+            {
+                self.enter(id);
+                return;
+            }
+        }
+        let width = ui.available_width();
+        let wide = width > 650.0;
+        let show_share = width > 430.0;
+        let size_x = ui.max_rect().right()
+            - if wide {
+                270.0
+            } else if show_share {
+                190.0
+            } else {
+                92.0
+            };
+        let share_x = size_x + 105.0;
+        let (header, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
+        for (x, label) in [(header.min.x + 36.0, "Name"), (size_x, "Size")] {
             ui.painter().text(
                 egui::pos2(x, header.center().y),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::proportional(10.0),
+                FontId::proportional(11.0),
+                MUTED,
+            );
+        }
+        if show_share {
+            ui.painter().text(
+                egui::pos2(share_x, header.center().y),
+                Align2::LEFT_CENTER,
+                "Share",
+                FontId::proportional(11.0),
+                MUTED,
+            );
+        }
+        if wide {
+            ui.painter().text(
+                egui::pos2(header.max.x - 70.0, header.center().y),
+                Align2::LEFT_CENTER,
+                "Type",
+                FontId::proportional(11.0),
                 MUTED,
             );
         }
         ui.separator();
         if self.filtered.is_empty() {
+            ui.add_space(18.0);
             ui.label(
                 RichText::new(if !self.filter.is_empty() {
-                    "No items match your filter."
-                } else if self.last_progress.is_some_and(|progress| progress.finished) {
-                    "No entries found."
+                    "No items match this filter."
+                } else if self.last_progress.is_some_and(|p| p.finished) {
+                    "This folder is empty."
                 } else {
-                    "Discovering entries…"
+                    "Discovering files…"
                 })
                 .color(MUTED),
             );
@@ -934,93 +1225,142 @@ impl SpaceWizApp {
         }
         let mut enter = None;
         let mut select = None;
-        egui::ScrollArea::vertical()
-            .id_salt("files")
-            .auto_shrink([false, false])
-            .show_rows(ui, 33.0, self.filtered.len(), |ui, range| {
-                for row in range {
-                    let entry = &self.view.entries[self.filtered[row]];
-                    let (rect, response) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 33.0), Sense::click());
-                    if self.selected == Some(entry.id) {
-                        ui.painter()
-                            .rect_filled(rect, 4.0, ACCENT.gamma_multiply(0.12));
-                    } else if response.hovered() {
-                        ui.painter().rect_filled(rect, 4.0, SURFACE);
-                    }
-                    let dot = egui::Rect::from_min_size(
-                        rect.min + Vec2::new(10.0, 11.0),
-                        Vec2::splat(10.0),
-                    );
-                    ui.painter().rect_filled(
-                        dot,
-                        if entry.kind == NodeKind::Directory {
-                            2.0
-                        } else {
-                            5.0
-                        },
-                        entry_color(&entry.name, entry.kind),
-                    );
-                    let name_rect = egui::Rect::from_min_max(
-                        rect.min + Vec2::new(30.0, 7.0),
-                        egui::pos2(size_x - 8.0, rect.max.y),
-                    );
-                    clipped_text(ui, name_rect, &entry.name, 13.0, TEXT);
-                    ui.painter().text(
-                        egui::pos2(size_x, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        format_bytes(entry.bytes),
-                        FontId::proportional(12.0),
-                        TEXT,
-                    );
+        let mut reveal_target = None;
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(("files", self.current))
+            .auto_shrink([false, false]);
+        if let Some(row) = keyboard_selection {
+            let row_height = 38.0 + ui.spacing().item_spacing.y;
+            scroll = scroll.vertical_scroll_offset(
+                (row as f32 * row_height - ui.available_height() * 0.5).max(0.0),
+            );
+        }
+        scroll.show_rows(ui, 38.0, self.filtered.len(), |ui, range| {
+            for row in range {
+                let entry = &self.view.entries[self.filtered[row]];
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::SelectableLabel,
+                        ui.is_enabled(),
+                        format!(
+                            "{}, {}, {}",
+                            entry.name,
+                            icons::content_label(&entry.name, entry.kind),
+                            format_bytes(entry.bytes)
+                        ),
+                    )
+                });
+                let fill = if self.selected == Some(entry.id) {
+                    ACCENT.gamma_multiply(0.13)
+                } else if response.hovered() {
+                    SURFACE
+                } else if row.is_multiple_of(2) {
+                    PANEL.gamma_multiply(0.55)
+                } else {
+                    BG
+                };
+                ui.painter().rect_filled(rect, 4.0, fill);
+                icons::draw(
+                    ui.painter(),
+                    egui::Rect::from_center_size(
+                        egui::pos2(rect.min.x + 16.0, rect.center().y),
+                        Vec2::splat(18.0),
+                    ),
+                    icons::for_entry(&entry.name, entry.kind),
+                    entry_color(&entry.name, entry.kind),
+                );
+                clipped_text(
+                    ui,
+                    egui::Rect::from_min_max(
+                        rect.min + Vec2::new(36.0, 10.0),
+                        egui::pos2(size_x - 12.0, rect.max.y),
+                    ),
+                    &entry.name,
+                    13.0,
+                    TEXT,
+                );
+                ui.painter().text(
+                    egui::pos2(size_x, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    format_bytes(entry.bytes),
+                    FontId::proportional(12.0),
+                    TEXT,
+                );
+                if show_share {
                     let share = if self.view.bytes > 0 {
-                        100.0 * entry.bytes as f64 / self.view.bytes as f64
+                        entry.bytes as f64 / self.view.bytes as f64
                     } else {
                         0.0
                     };
-                    ui.painter().text(
-                        egui::pos2(share_x, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        format!("{share:.1}%"),
-                        FontId::proportional(12.0),
-                        MUTED,
+                    let bar = egui::Rect::from_min_size(
+                        egui::pos2(share_x, rect.center().y - 2.0),
+                        Vec2::new(34.0, 4.0),
+                    );
+                    ui.painter().rect_filled(bar, 2.0, LINE);
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(bar.min, Vec2::new(34.0 * share as f32, 4.0)),
+                        2.0,
+                        entry_color(&entry.name, entry.kind),
                     );
                     ui.painter().text(
-                        egui::pos2(type_x, rect.center().y),
+                        egui::pos2(share_x + 40.0, rect.center().y),
                         Align2::LEFT_CENTER,
-                        kind_label(entry.kind),
+                        format!("{:.1}%", share * 100.0),
                         FontId::proportional(11.0),
                         MUTED,
                     );
-                    if response.clicked() {
-                        select = Some(entry.id);
-                    }
-                    if response.double_clicked() && entry.kind == NodeKind::Directory {
-                        enter = Some(entry.id);
-                    }
-                    response.on_hover_text(&entry.name).context_menu(|ui| {
-                        if entry.kind == NodeKind::Directory
-                            && ui.button("Explore folder").clicked()
-                        {
-                            enter = Some(entry.id);
-                            ui.close();
-                        }
-                        if ui.button("Copy path").clicked() {
-                            if let Some(scan) = &self.scan
-                                && let Ok(tree) = scan.tree.read()
-                            {
-                                ctx.copy_text(tree.path(entry.id).to_string_lossy().into_owned());
-                            }
-                            ui.close();
-                        }
-                    });
                 }
-            });
+                if wide {
+                    ui.painter().text(
+                        egui::pos2(rect.max.x - 70.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        icons::content_label(&entry.name, entry.kind),
+                        FontId::proportional(11.0),
+                        MUTED,
+                    );
+                }
+                if response.clicked() {
+                    select = Some(entry.id);
+                }
+                if response.double_clicked() && entry.kind == NodeKind::Directory {
+                    enter = Some(entry.id);
+                }
+                response.on_hover_text(&entry.name).context_menu(|ui| {
+                    if entry.kind == NodeKind::Directory && ui.button("Explore folder").clicked() {
+                        enter = Some(entry.id);
+                        ui.close();
+                    }
+                    if ui.button("Show in file manager").clicked() {
+                        reveal_target = Some((entry.id, entry.kind));
+                        ui.close();
+                    }
+                    if ui.button("Copy path").clicked() {
+                        if let Some(scan) = &self.scan
+                            && let Ok(tree) = scan.tree.read()
+                        {
+                            ctx.copy_text(tree.path(entry.id).to_string_lossy().into_owned());
+                        }
+                        ui.close();
+                    }
+                });
+            }
+        });
         if let Some(id) = select {
             self.selected = Some(id);
         }
         if let Some(id) = enter {
             self.enter(id);
+        }
+        if let Some((id, kind)) = reveal_target {
+            let path = self
+                .scan
+                .as_ref()
+                .and_then(|scan| scan.tree.read().ok().map(|tree| tree.path(id)));
+            if let Some(path) = path {
+                self.show_in_manager(&path, kind);
+            }
         }
     }
 }
@@ -1054,18 +1394,58 @@ impl eframe::App for SpaceWizApp {
                 }
             }
         }
+        if let Some(receiver) = &self.reveal_result {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.reveal_result = None;
+                    if let Err(error) = result {
+                        self.message = Some(error);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.reveal_result = None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100))
+                }
+            }
+        }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
-            self.choose_folder(ctx);
+            self.show_scan_dialog = true;
         }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
-            self.rescan();
-        }
-        if !ctx.egui_wants_keyboard_input()
-            && ctx.input(|input| input.key_pressed(egui::Key::Backspace))
+        if self.workspace == Workspace::Explorer
+            && self.scan.is_some()
+            && !self.show_scan_dialog
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
         {
-            self.up();
+            self.finder.open();
         }
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if self.workspace == Workspace::Explorer && !self.finder.is_open() && !self.show_scan_dialog
+        {
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+                self.rescan();
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft))
+            {
+                self.go_back();
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight))
+            {
+                self.go_forward();
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+                self.focus_filter = true;
+            }
+            if !ctx.egui_wants_keyboard_input()
+                && ctx.input(|input| input.key_pressed(egui::Key::Backspace))
+            {
+                self.up();
+            }
+        }
+        if self.show_scan_dialog && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.show_scan_dialog = false;
+        } else if self.workspace == Workspace::Explorer
+            && !self.finder.is_open()
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
             self.selected = None;
         }
         if let Some(scan) = &self.scan {
@@ -1100,12 +1480,24 @@ impl eframe::App for SpaceWizApp {
                     .inner_margin(egui::Margin::symmetric(20, 10)),
             )
             .show_inside(root_ui, |ui| {
-                if self.scan.is_none() {
+                if self.workspace == Workspace::Cleaner {
+                    self.cleaner.show(ui);
+                } else if self.scan.is_none() {
                     self.empty(ui);
                 } else {
                     self.content(ui, ctx);
                 }
             });
+        self.scan_dialog(ctx);
+        if self.workspace == Workspace::Explorer {
+            let result = self
+                .scan
+                .as_ref()
+                .and_then(|scan| self.finder.show(ctx, &scan.tree, scan.progress().finished));
+            if let Some(id) = result {
+                self.jump_to_result(id);
+            }
+        }
         egui::Window::new("Scan issues").open(&mut self.show_errors).default_width(650.0).show(ctx, |ui| {
             ui.label("Some entries could not be inspected. Results include every accessible entry found.");
             ui.add_space(8.0);
@@ -1129,6 +1521,24 @@ fn sort_entries(entries: &mut [Entry]) {
     entries.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
 }
 
+fn tab_button(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .color(if selected { ACCENT } else { MUTED })
+                .strong(),
+        )
+        .fill(if selected {
+            ACCENT.gamma_multiply(0.12)
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(Stroke::NONE)
+        .corner_radius(8)
+        .min_size(Vec2::new(54.0, 30.0)),
+    )
+}
+
 fn clipped_text(ui: &egui::Ui, rect: egui::Rect, text: &str, size: f32, color: Color32) {
     ui.painter()
         .with_clip_rect(rect.intersect(ui.clip_rect()))
@@ -1150,35 +1560,213 @@ fn paint_tile(
     selected: bool,
     directory: bool,
 ) {
-    ui.painter().rect_filled(
+    let typography = tile_typography(rect, false);
+    let fill = tint(BG, color, if directory { 0.25 } else { 0.50 });
+    ui.painter().rect_filled(rect, 5.0, fill);
+    if directory && rect.height() > typography.header {
+        let header = egui::Rect::from_min_max(
+            rect.min,
+            egui::pos2(rect.right(), rect.top() + typography.header - 4.0),
+        );
+        ui.painter().rect_filled(header, 5.0, tint(BG, color, 0.34));
+    }
+    ui.painter().rect_stroke(
         rect,
-        4.0,
-        color.gamma_multiply(if directory { 0.67 } else { 0.83 }),
+        5.0,
+        Stroke::new(
+            if selected { 2.0_f32 } else { 1.0_f32 },
+            if selected {
+                ACCENT
+            } else {
+                tint(BG, color, 0.64)
+            },
+        ),
+        egui::StrokeKind::Inside,
     );
-    if selected {
-        ui.painter().rect_stroke(
-            rect,
-            4.0,
-            Stroke::new(2.0_f32, ACCENT),
-            egui::StrokeKind::Inside,
-        );
+    if rect.width() < 44.0 || rect.height() < 24.0 {
+        return;
     }
-    if rect.width() > 48.0 && rect.height() > 23.0 {
-        clipped_text(
+    let icon = crate::icons::for_entry(
+        name,
+        if directory {
+            NodeKind::Directory
+        } else {
+            NodeKind::File
+        },
+    );
+    let title_y = rect.top() + typography.padding;
+    crate::icons::draw(
+        ui.painter(),
+        egui::Rect::from_min_size(
+            egui::pos2(rect.left() + typography.padding, title_y),
+            Vec2::splat(typography.icon),
+        ),
+        icon,
+        color,
+    );
+    map_label(
+        ui,
+        egui::Rect::from_min_max(
+            egui::pos2(
+                rect.left() + typography.padding + typography.icon + 8.0,
+                title_y,
+            ),
+            egui::pos2(
+                rect.right() - typography.padding,
+                title_y + typography.icon + 2.0,
+            ),
+        ),
+        name,
+        typography.name,
+        TEXT,
+    );
+    if rect.width() > 70.0 && rect.height() >= typography.header - 3.0 {
+        map_label(
             ui,
-            egui::Rect::from_min_max(rect.min + Vec2::new(9.0, 7.0), rect.max - Vec2::splat(5.0)),
-            name,
-            13.0,
-            Color32::WHITE,
-        );
-    }
-    if rect.width() > 60.0 && rect.height() > 43.0 {
-        clipped_text(
-            ui,
-            egui::Rect::from_min_max(rect.min + Vec2::new(9.0, 25.0), rect.max - Vec2::splat(5.0)),
+            egui::Rect::from_min_max(
+                rect.min
+                    + Vec2::new(
+                        typography.padding + 1.0,
+                        typography.padding + typography.icon + 5.0,
+                    ),
+                egui::pos2(
+                    rect.right() - typography.padding,
+                    rect.top() + typography.header - 4.0,
+                ),
+            ),
             &format_bytes(bytes),
-            10.0,
-            Color32::from_white_alpha(185),
+            typography.metric,
+            tint(TEXT, color, 0.16),
+        );
+    }
+}
+
+struct TileTypography {
+    padding: f32,
+    icon: f32,
+    name: f32,
+    metric: f32,
+    header: f32,
+}
+
+fn tile_typography(rect: egui::Rect, preview: bool) -> TileTypography {
+    let (padding, icon, name, metric, header) = if preview {
+        if rect.width() >= 150.0 && rect.height() >= 65.0 {
+            (9.0, 17.0, 13.0, 11.5, 51.0)
+        } else if rect.width() >= 75.0 && rect.height() >= 38.0 {
+            (6.0, 15.0, 12.0, 11.0, 43.0)
+        } else {
+            (4.0, 12.0, 10.5, 10.0, 28.0)
+        }
+    } else if rect.width() >= 180.0 && rect.height() >= 90.0 {
+        (14.0, 22.0, 16.0, 13.0, 65.0)
+    } else if rect.width() >= 95.0 && rect.height() >= 55.0 {
+        (10.0, 18.0, 13.0, 12.0, 55.0)
+    } else {
+        (7.0, 14.0, 11.5, 10.5, 43.0)
+    };
+    TileTypography {
+        padding,
+        icon,
+        name,
+        metric,
+        header,
+    }
+}
+
+fn tint(base: Color32, color: Color32, amount: f32) -> Color32 {
+    let mix = |a: u8, b: u8| (f32::from(a) * (1.0 - amount) + f32::from(b) * amount) as u8;
+    Color32::from_rgb(
+        mix(base.r(), color.r()),
+        mix(base.g(), color.g()),
+        mix(base.b(), color.b()),
+    )
+}
+
+fn map_label(ui: &egui::Ui, rect: egui::Rect, text: &str, size: f32, color: Color32) {
+    if rect.width() < 8.0 || rect.height() < 8.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        FontId::proportional(size),
+        color,
+    );
+    job.wrap.max_width = rect.width();
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    ui.painter()
+        .with_clip_rect(rect.intersect(ui.clip_rect()))
+        .galley(rect.min, galley, color);
+}
+
+fn paint_preview(ui: &egui::Ui, tile: &PreviewTile) {
+    let folder = tile.kind == NodeKind::Directory;
+    let color = tile.color;
+    let typography = tile_typography(tile.bounds, true);
+    ui.painter().rect_filled(
+        tile.bounds,
+        3.0,
+        tint(BG, color, if folder { 0.29 } else { 0.56 }),
+    );
+    ui.painter().rect_stroke(
+        tile.bounds,
+        3.0,
+        Stroke::new(0.8_f32, tint(BG, color, 0.66)),
+        egui::StrokeKind::Inside,
+    );
+    if tile.bounds.width() < 38.0 || tile.bounds.height() < 18.0 {
+        return;
+    }
+    let icon = crate::icons::for_entry(&tile.label, tile.kind);
+    crate::icons::draw(
+        ui.painter(),
+        egui::Rect::from_min_size(
+            tile.bounds.min + Vec2::splat(typography.padding),
+            Vec2::splat(typography.icon),
+        ),
+        icon,
+        color,
+    );
+    map_label(
+        ui,
+        egui::Rect::from_min_max(
+            tile.bounds.min
+                + Vec2::new(
+                    typography.padding + typography.icon + 5.0,
+                    typography.padding,
+                ),
+            egui::pos2(
+                tile.bounds.right() - typography.padding,
+                tile.bounds.top() + typography.padding + typography.icon + 2.0,
+            ),
+        ),
+        &tile.label,
+        typography.name,
+        TEXT,
+    );
+    if tile.bounds.width() >= 78.0
+        && typography.header >= 38.0
+        && tile.bounds.height() >= typography.header - 3.0
+    {
+        map_label(
+            ui,
+            egui::Rect::from_min_max(
+                tile.bounds.min
+                    + Vec2::new(
+                        typography.padding + 1.0,
+                        typography.padding + typography.icon + 4.0,
+                    ),
+                egui::pos2(
+                    tile.bounds.right() - typography.padding,
+                    tile.bounds.top() + typography.header - 3.0,
+                ),
+            ),
+            &format_bytes(tile.bytes),
+            typography.metric,
+            tint(TEXT, color, 0.18),
         );
     }
 }
@@ -1198,7 +1786,7 @@ fn collect_previews(
     budget: &mut usize,
     output: &mut Vec<PreviewTile>,
 ) {
-    if depth == 0 || *budget == 0 || bounds.width() < 42.0 || bounds.height() < 22.0 {
+    if depth == 0 || *budget == 0 || bounds.width() < 50.0 || bounds.height() < 27.0 {
         return;
     }
 
@@ -1206,8 +1794,8 @@ fn collect_previews(
         .children
         .iter()
         .map(|&id| (id, tree.nodes[id].bytes));
-    let slots = ((bounds.area() / 1550.0) as usize)
-        .clamp(2, 18)
+    let slots = ((bounds.area() / 2600.0) as usize)
+        .clamp(2, 14)
         .min(*budget);
     let tiles = treemap::layout_iter_limited(weights, bounds, slots);
     // Reserve room for siblings before exploring another level.
@@ -1221,24 +1809,27 @@ fn collect_previews(
             output.push(PreviewTile {
                 bounds,
                 label: format!("+{} more", format_count(tile.items as u64)),
-                color: SURFACE,
+                color: MUTED,
+                kind: NodeKind::Other,
+                bytes: tile.bytes,
             });
             continue;
         }
         let node = &tree.nodes[tile.id];
         let label = node.name.to_string_lossy().into_owned();
-        let color =
-            entry_color(&label, node.kind).gamma_multiply(if node.is_dir() { 0.72 } else { 0.9 });
+        let color = entry_color(&label, node.kind);
         output.push(PreviewTile {
             bounds,
             label,
             color,
+            kind: node.kind,
+            bytes: tile.bytes,
         });
         if node.is_dir() {
             collect_previews(
                 tree,
                 tile.id,
-                preview_bounds(bounds, 20.0),
+                preview_bounds(bounds, tile_typography(bounds, true).header),
                 depth - 1,
                 budget,
                 output,
@@ -1248,48 +1839,19 @@ fn collect_previews(
 }
 
 fn entry_color(name: &str, kind: NodeKind) -> Color32 {
-    if kind == NodeKind::Symlink {
-        return Color32::from_rgb(168, 139, 206);
-    }
-    let extension = Path::new(name)
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    match extension.as_str() {
-        "mp4" | "mkv" | "mov" | "avi" | "webm" => Color32::from_rgb(162, 107, 171),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "raw" => Color32::from_rgb(90, 139, 189),
-        "zip" | "7z" | "rar" | "gz" | "tar" | "iso" => Color32::from_rgb(184, 133, 85),
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" => Color32::from_rgb(158, 117, 153),
-        "rs" | "js" | "ts" | "py" | "go" | "cpp" | "c" | "h" | "json" | "toml" => {
-            Color32::from_rgb(74, 152, 144)
-        }
-        "pdf" | "doc" | "docx" | "txt" | "md" | "xlsx" => Color32::from_rgb(143, 148, 106),
-        _ => {
-            let colors = [
-                Color32::from_rgb(61, 133, 134),
-                Color32::from_rgb(75, 120, 157),
-                Color32::from_rgb(118, 110, 156),
-                Color32::from_rgb(129, 128, 98),
-                Color32::from_rgb(156, 112, 103),
-                Color32::from_rgb(77, 142, 117),
-            ];
-            let hash = name.bytes().fold(0usize, |hash, byte| {
-                hash.wrapping_mul(31).wrapping_add(byte as usize)
-            });
-            colors[hash % colors.len()]
-        }
-    }
-}
-
-fn kind_label(kind: NodeKind) -> &'static str {
-    match kind {
-        NodeKind::Directory => "Folder",
-        NodeKind::File => "File",
-        NodeKind::Symlink => "Link",
-        NodeKind::Other => "Special",
-        NodeKind::Unreadable => "Unreadable",
-        NodeKind::MountPoint => "Volume",
+    use crate::icons::Icon;
+    match crate::icons::for_entry(name, kind) {
+        Icon::Folder => Color32::from_rgb(111, 226, 189),
+        Icon::Image => Color32::from_rgb(97, 174, 241),
+        Icon::Video => Color32::from_rgb(191, 157, 231),
+        Icon::Audio => Color32::from_rgb(227, 151, 185),
+        Icon::Archive => Color32::from_rgb(230, 181, 111),
+        Icon::Code => Color32::from_rgb(86, 211, 199),
+        Icon::Application => Color32::from_rgb(232, 153, 123),
+        Icon::Document => Color32::from_rgb(190, 202, 139),
+        Icon::Link => Color32::from_rgb(179, 157, 226),
+        Icon::Warning => Color32::from_rgb(237, 162, 132),
+        _ => Color32::from_rgb(151, 169, 190),
     }
 }
 
@@ -1303,6 +1865,14 @@ pub fn format_bytes(bytes: u64) -> String {
         "{:.1} {}",
         bytes as f64 / 1024_f64.powi(exponent as i32),
         UNITS[exponent]
+    )
+}
+
+fn file_count(count: u64) -> String {
+    format!(
+        "{} {}",
+        format_count(count),
+        if count == 1 { "file" } else { "files" }
     )
 }
 
@@ -1320,38 +1890,6 @@ fn format_count(count: u64) -> String {
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
-}
-
-fn reveal(path: &Path, directory: bool) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    let result = {
-        let mut command = std::process::Command::new("explorer.exe");
-        if directory {
-            command.arg(path);
-        } else {
-            command.arg(format!("/select,{}", path.display()));
-        }
-        command.spawn()
-    };
-    #[cfg(target_os = "macos")]
-    let result = {
-        let mut command = std::process::Command::new("open");
-        if !directory {
-            command.arg("-R");
-        }
-        command.arg(path).spawn()
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open")
-        .arg(if directory {
-            path
-        } else {
-            path.parent().unwrap_or(path)
-        })
-        .spawn();
-    result
-        .map(|_| ())
-        .map_err(|error| format!("Could not open file manager — {error}"))
 }
 
 #[cfg(test)]
@@ -1484,7 +2022,8 @@ mod map_interaction_tests {
         let click_center = |app: &mut SpaceWizApp, time| {
             draw(app, time, Vec::new());
             let map = app.map_cache.as_ref().unwrap().bounds;
-            assert!(map.height() > 500.0);
+            assert!(map.height() > 400.0);
+            assert!((map.max.y - 600.0).abs() < 2.0);
             let pos = map.center();
             for (offset, pressed) in [(0.01, true), (0.02, false)] {
                 draw(
@@ -1537,8 +2076,91 @@ mod map_interaction_tests {
 
         app.up();
         assert_eq!(location(&app), outer);
+        app.go_back();
+        assert_eq!(location(&app), inner);
+        app.go_forward();
+        assert_eq!(location(&app), outer);
+        let file_id = app
+            .scan
+            .as_ref()
+            .unwrap()
+            .tree
+            .read()
+            .unwrap()
+            .nodes
+            .iter()
+            .position(|node| node.name == "file.bin")
+            .unwrap();
+        app.jump_to_result(file_id);
+        assert_eq!(location(&app), inner);
+        assert_eq!(app.selected_entry().unwrap().1, file);
+        assert!(!app.show_map);
+        assert_eq!(app.filter, "file.bin");
         app.show_map = false;
         draw(&mut app, 4.0, Vec::new());
         assert!(app.map_cache.is_none());
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn location_chooser_shortcut_opens_and_escape_closes_at_compact_width() {
+        let ctx = egui::Context::default();
+        let mut app = SpaceWizApp::new(&ctx, None);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut SpaceWizApp, key, modifiers| {
+            let _output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(640.0, 480.0),
+                    )),
+                    modifiers,
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(app, ui, &mut frame),
+            );
+        };
+        draw(&mut app, egui::Key::O, egui::Modifiers::COMMAND);
+        assert!(app.show_scan_dialog);
+        draw(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.show_scan_dialog);
+    }
+
+    #[test]
+    fn new_visit_after_back_replaces_forward_history() {
+        let mut navigation = Navigation::default();
+        navigation.visit(4);
+        navigation.visit(9);
+        assert_eq!(navigation.back(), Some(4));
+        assert_eq!(navigation.forward(), Some(9));
+        assert_eq!(navigation.back(), Some(4));
+        navigation.visit(12);
+        assert_eq!(navigation.forward(), None);
+        assert_eq!(navigation.back(), Some(4));
+        assert_eq!(navigation.back(), Some(0));
+        assert_eq!(navigation.back(), None);
+    }
+
+    #[test]
+    fn revisiting_current_location_does_not_duplicate_history() {
+        let mut navigation = Navigation::default();
+        navigation.visit(0);
+        navigation.visit(4);
+        navigation.visit(4);
+        assert_eq!(navigation.back(), Some(0));
+        assert_eq!(navigation.back(), None);
+        assert_eq!(navigation.forward(), Some(4));
+        assert_eq!(navigation.forward(), None);
     }
 }

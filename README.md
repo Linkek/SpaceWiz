@@ -1,8 +1,8 @@
 # SpaceWiz ✨
 
-**Find the folders that ate your free space.** SpaceWiz is a native Rust disk explorer for Windows, Linux, and macOS. Scan a whole drive or a single folder, then click through a live map to see what’s taking up room.
+**Find the folders that ate your free space.** SpaceWiz is a native Rust disk explorer for Windows, Linux, and macOS. Scan a drive, follow the biggest block into its folder, and jump straight to the file in your desktop file manager. The Cleaner tab lets you review old temporary files for removal.
 
-[Download SpaceWiz](https://github.com/Linkek/SpaceWiz/releases/latest) · [Get started](#get-started) · [Use the terminal scanner](#terminal-scanner)
+[Download SpaceWiz](https://github.com/Linkek/SpaceWiz/releases/latest) · [Explore your disk](#get-started) · [Clean temporary files](#clean-temporary-files) · [Terminal scanner](#terminal-scanner)
 
 ![SpaceWiz showing a full-window treemap with folder previews, breadcrumbs, and Map and List tabs](docs/spacewiz-map.png)
 
@@ -19,21 +19,38 @@ Pick your archive from the [latest release](https://github.com/Linkek/SpaceWiz/r
 
 If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/#latest-supported-redistributable-version).
 
-The Linux archive is built on Ubuntu 24.04. It needs a working OpenGL/EGL setup under Wayland or X11. If your desktop has no XDG file picker portal, use **Scan path…**. On older distributions, you can build from source. The macOS bundles are unsigned and unnotarized. See [Apple’s guidance for opening downloaded apps](https://support.apple.com/en-us/102445) if macOS shows a prompt.
+The Linux archive is built on Ubuntu 24.04. It needs a working OpenGL/EGL setup under Wayland or X11. You can enter a path under **New scan** on desktops without a file picker portal. On older distributions, you can build from source. The macOS bundles are unsigned and unnotarized. See [Apple’s guidance for opening downloaded apps](https://support.apple.com/en-us/102445) if macOS shows a prompt.
+
+On Linux, you can also add SpaceWiz to the desktop app menu. Run these commands from the extracted archive with `~/.local/bin` on your desktop session’s `PATH`.
+
+```sh
+install -Dm755 spacewiz ~/.local/bin/spacewiz
+install -Dm644 share/applications/org.spacewiz.SpaceWiz.desktop ~/.local/share/applications/org.spacewiz.SpaceWiz.desktop
+install -Dm644 share/icons/hicolor/scalable/apps/org.spacewiz.SpaceWiz.svg ~/.local/share/icons/hicolor/scalable/apps/org.spacewiz.SpaceWiz.svg
+```
 
 ## Get started
 
-1. **Pick a starting point.** Choose **Drives → C:** for a whole Windows drive, select another mounted volume, or use **Open folder…** for a smaller scan. **Scan path…** also accepts a local or network path.
-2. **Click the big block.** Large folder blocks preview files and subfolders several levels deep. Any click inside a folder block makes that folder fill the map and its immediate contents become clickable. Click a file for its size, path, and file-manager actions.
-3. **Go back or switch views.** Use **Up** or click a breadcrumb to return to a parent. **Map** and **List** each fill the workspace. The list includes entries with no area on the map, such as empty files, links, and skipped mount points.
-4. **Keep exploring while it scans.** Results update as files arrive. Use the filter to narrow the current folder. **Cancel** keeps the results collected so far, and the issues button shows unreadable paths.
+1. **Pick a starting point.** Click a drive on the home screen to scan the entire volume. **New scan** also accepts a folder or network path. You can explore results as they arrive. **Stop scan** keeps what SpaceWiz has found.
+2. **Follow the space.** The area of each block shows its share of the folder’s bytes. Large blocks preview their contents. Click anywhere inside a folder to expand it one level. Click a file to see its size and location. **List** also shows empty files, links, and skipped mounts.
+3. **Move around.** Follow the breadcrumbs to an ancestor or use the Back and Forward arrows to retrace your route. Right-click a map block or list row for **Show in file manager** and **Copy path**. The arrow beside **More** opens the current folder in your file manager. **More** includes **Copy current folder path**. Linux desktops without item selection support open the containing directory.
+4. **Jump by name.** **Find** searches files and folders across the entire scan. Pick a result to open its folder or locate the file in the list. Use **Filter this folder** to narrow just the current view.
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+O` / `Cmd+O` | Open the folder picker |
+| `Ctrl+O` / `Cmd+O` | Choose a drive, folder, or path |
+| `Ctrl+K` / `Cmd+K` | Find a file or folder anywhere in the scan |
+| `Ctrl+F` / `Cmd+F` | Filter the current folder |
+| `Alt+Left` / `Alt+Right` | Go back or forward |
 | `F5` | Rescan the starting drive or folder |
 | `Backspace` | Go up a folder when typing focus is clear |
-| `Esc` | Close item details |
+| `Esc` | Dismiss search or item details |
+
+## Clean temporary files
+
+Open **Cleaner → Preview files**. The preview looks at the top level of the listed temporary folders. It includes nonempty `.tmp`, `.temp`, and `.dmp` files owned by your account and last modified at least seven days ago. Directories, symbolic links, junctions and files with multiple hard links are excluded. Your Explorer scan and Cleaner locations are independent.
+
+Every file starts unchecked. Close apps that may still use the files, select the ones you recognize, and choose **Review deletion…** to review their paths and total. **Deletion is permanent and bypasses the Recycle Bin or Trash.** SpaceWiz rechecks each selected file before removal and reports the result. On Linux and macOS, if a file changes during removal and cannot be returned to its original name, cleanup stops and shows its recovery path. The byte total measures logical file sizes.
 
 ## What the numbers mean
 

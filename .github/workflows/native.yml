@@ -84,8 +84,11 @@ jobs:
       - name: Package Linux executables
         if: runner.os == 'Linux'
         run: |
-          mkdir -p dist
-          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" spacewiz spacewiz-scan
+          mkdir -p dist package/share/applications package/share/icons/hicolor/scalable/apps
+          cp "target/${{ matrix.target }}/release/spacewiz" "target/${{ matrix.target }}/release/spacewiz-scan" package/
+          cp assets/org.spacewiz.SpaceWiz.desktop package/share/applications/
+          cp assets/spacewiz.svg package/share/icons/hicolor/scalable/apps/org.spacewiz.SpaceWiz.svg
+          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C package spacewiz spacewiz-scan share
       - name: Package macOS application
         if: runner.os == 'macOS'
         run: |
@@ -102,6 +105,8 @@ jobs:
           package = next(package for package in metadata["packages"] if package["name"] == "spacewiz")
           contents = Path("package/SpaceWiz.app/Contents")
           (contents / "MacOS").mkdir(parents=True)
+          (contents / "Resources").mkdir()
+          shutil.copy2("assets/spacewiz.icns", contents / "Resources/SpaceWiz.icns")
           release = Path("target/${{ matrix.target }}/release")
           shutil.copy2(release / "spacewiz", contents / "MacOS/spacewiz")
           shutil.copy2(release / "spacewiz-scan", "package/spacewiz-scan")
@@ -110,6 +115,7 @@ jobs:
                   "CFBundleName": "SpaceWiz",
                   "CFBundleDisplayName": "SpaceWiz",
                   "CFBundleExecutable": "spacewiz",
+                  "CFBundleIconFile": "SpaceWiz.icns",
                   "CFBundleIdentifier": "org.spacewiz.SpaceWiz",
                   "CFBundleInfoDictionaryVersion": "6.0",
                   "CFBundlePackageType": "APPL",
