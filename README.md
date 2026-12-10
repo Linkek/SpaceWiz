@@ -12,10 +12,12 @@ Pick your archive from the [latest release](https://github.com/Linkek/SpaceWiz/r
 
 | System | Archive | Start here |
 | --- | --- | --- |
-| Windows x64 | `spacewiz-x86_64-pc-windows-msvc.zip` | Extract the ZIP and open `spacewiz.exe`. |
-| Linux x64 | `spacewiz-x86_64-unknown-linux-gnu.tar.gz` | Extract it and run `./spacewiz` from the extracted directory. |
-| macOS Apple Silicon | `spacewiz-aarch64-apple-darwin.tar.gz` | Extract it and open `SpaceWiz.app`. |
-| macOS Intel | `spacewiz-x86_64-apple-darwin.tar.gz` | Extract it and open `SpaceWiz.app`. |
+| Windows x64 | [Download ZIP](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-pc-windows-msvc.zip) | Extract the ZIP and open `spacewiz.exe`. |
+| Linux x64 | [Download TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-unknown-linux-gnu.tar.gz) | Extract it and run `./spacewiz` from the extracted directory. |
+| macOS Apple Silicon | [Download TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-aarch64-apple-darwin.tar.gz) | Extract it and open `SpaceWiz.app`. |
+| macOS Intel | [Download TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-apple-darwin.tar.gz) | Extract it and open `SpaceWiz.app`. |
+
+If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/#latest-supported-redistributable-version).
 
 The Linux archive is built on Ubuntu 24.04. It needs a working OpenGL/EGL setup under Wayland or X11. If your desktop has no XDG file picker portal, use **Scan path…**. On older distributions, you can build from source. The macOS bundles are unsigned and unnotarized. See [Apple’s guidance for opening downloaded apps](https://support.apple.com/en-us/102445) if macOS shows a prompt.
 
