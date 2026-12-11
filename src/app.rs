@@ -1158,6 +1158,7 @@ impl SpaceWizApp {
             .collapsible(false)
             .resizable(true)
             .default_width(640.0)
+            .default_height((ctx.content_rect().height() - 70.0).clamp(240.0, 680.0))
             .max_height((ctx.content_rect().height() - 70.0).max(240.0))
             .vscroll(true)
             .show(ctx, |ui| {
