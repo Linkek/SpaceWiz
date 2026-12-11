@@ -376,7 +376,7 @@ fn rpm_owners(paths: &Candidates<'_>, owners: &mut Owners) {
                 if let Some(pkg) = &package
                     && kernel_paths
                         .as_ref()
-                        .is_some_and(|paths| paths.iter().any(|kernel| path.starts_with(kernel)))
+                        .is_some_and(|paths| paths.iter().any(|kernel| line == kernel))
                 {
                     kernel_owners.insert(pkg.target.clone());
                 }

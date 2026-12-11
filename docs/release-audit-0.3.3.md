@@ -15,7 +15,7 @@ The audit covered the scanner and disk map, drive discovery, cache preview and d
 
 ## Measured on Windows
 
-These are synthetic release-profile measurements on one machine against the tagged 0.3.2 source. Explorer and Apps timings measure application code. They exclude input delivery, drawing and GPU time. Background completion is shown separately where it affects the experience.
+These are synthetic release-profile measurements on one Windows machine against the tagged 0.3.2 source. Both benchmark builds used the Windows GNU toolchain. The downloadable Windows application uses MSVC. Explorer and Apps timings measure application code and exclude input delivery, drawing and GPU time. Background completion is shown separately where it affects the experience.
 
 | Workload | 0.3.2 | 0.3.3 |
 | --- | ---: | ---: |
@@ -38,6 +38,7 @@ Both scanner versions returned the same file and byte counts with zero errors. T
 - A Windows scanner check uses a real loopback SMB share containing a disposable directory. A separate Linux scanner check compares the default scan with `--cross-filesystems` in a private mount namespace. The default counts one file and two skipped mounts. Crossing the mounts counts all three files.
 - The [cross-platform scanner fixture](../scripts/check-scanner.py) compares the release executable with an independent filesystem walk. It runs 45 scans per platform across three worker settings, then checks missing-root behavior and invalid arguments. It covers Unicode, hard links, empty files, and directory loops.
 - A private Linux mount namespace tests both a directory bind mount and an individual file bind mount under a cache root. Only the ordinary eligible file enters the preview. Disposable package databases exercise native removal behavior without modifying installed applications on the test computer.
+- Native DNF4, DNF5 and Zypper fixtures tested single-package removal, dependency refusal, and protected or locked packages. DNF4 and DNF5 also refused a removal when protection was added after the initial review. A Debian fixture exercised a hold applied after review and a subsequent retry.
 - The site suite checks desktop and mobile layouts, keyboard and touch navigation, download destinations, accessibility, and operation with JavaScript disabled.
 - For native formatting, lint, test, build and packaging logs, see the [native build history](https://github.com/Linkek/SpaceWiz/actions/workflows/native.yml). To verify a download, compare its SHA-256 digest with the manifest on the [0.3.3 release](https://github.com/Linkek/SpaceWiz/releases/tag/v0.3.3).
 
