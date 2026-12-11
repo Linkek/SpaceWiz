@@ -27,6 +27,7 @@ pub enum Icon {
     Open,
     Copy,
     Drive,
+    Network,
     Map,
     List,
     Close,
@@ -86,6 +87,7 @@ pub fn content_label(name: &str, kind: NodeKind) -> &'static str {
         Icon::Document => "Document",
         Icon::Link => "Link",
         Icon::Drive => "Volume",
+        Icon::Network => "Network drive",
         Icon::Warning => "Unreadable",
         _ => "File",
     }
@@ -295,6 +297,13 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             box_at(3.0, 14.0, 18.0, 6.0, 2.0);
             line(&[(7.0, 17.0), (7.5, 17.0)]);
             line(&[(11.0, 17.0), (11.5, 17.0)]);
+        }
+        Icon::Network => {
+            box_at(8.0, 3.0, 8.0, 6.0, 1.0);
+            line(&[(12.0, 9.0), (12.0, 14.0)]);
+            line(&[(6.0, 16.0), (6.0, 14.0), (18.0, 14.0), (18.0, 16.0)]);
+            box_at(3.0, 16.0, 6.0, 5.0, 1.0);
+            box_at(15.0, 16.0, 6.0, 5.0, 1.0);
         }
         Icon::Map => {
             box_at(3.0, 3.0, 18.0, 18.0, 2.0);

@@ -9,6 +9,7 @@ use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Stroke, Vec2}
 use crate::apps_ui::InstalledAppsUi;
 use crate::cleaner_ui::CleanerUi;
 use crate::icons::{self, Icon};
+use crate::network_locations::{NetworkLocations, same_location, validate_location};
 use crate::scanner::{NodeKind, ScanHandle, ScanOptions, ScanTree};
 use crate::treemap::{self, REMAINDER_ID};
 use crate::volumes::{self, Volume};
@@ -155,6 +156,18 @@ impl Navigation {
     }
 }
 
+#[derive(Default)]
+struct NetworkLocationDraft {
+    path: String,
+    error: Option<String>,
+    focus_path: bool,
+}
+
+struct NetworkDriveCard {
+    volume: Volume,
+    saved_shortcut: Option<PathBuf>,
+}
+
 pub struct SpaceWizApp {
     scan: Option<ScanHandle>,
     path_input: String,
@@ -174,6 +187,11 @@ pub struct SpaceWizApp {
     map_context_entry: Option<Entry>,
     volumes: Vec<Volume>,
     volume_discovery: Option<Receiver<Vec<Volume>>>,
+    network_locations: NetworkLocations,
+    network_drives: Vec<NetworkDriveCard>,
+    network_draft: Option<NetworkLocationDraft>,
+    network_notice: Option<String>,
+    scan_path_error: Option<String>,
     workspace: Workspace,
     cleaner: CleanerUi,
     apps: InstalledAppsUi,
@@ -235,6 +253,11 @@ impl SpaceWizApp {
             map_context_entry: None,
             volumes: Vec::new(),
             volume_discovery: None,
+            network_locations: NetworkLocations::load(),
+            network_drives: Vec::new(),
+            network_draft: None,
+            network_notice: None,
+            scan_path_error: None,
             workspace: Workspace::Explorer,
             cleaner: CleanerUi::default(),
             apps: InstalledAppsUi::default(),
@@ -244,6 +267,7 @@ impl SpaceWizApp {
             reveal_result: None,
             finder: crate::finder::Finder::default(),
         };
+        app.refresh_network_drives();
         app.discover_volumes(ctx);
         if let Some((path, scan)) = initial_scan {
             app.set_scan(path, scan);
@@ -277,7 +301,7 @@ impl SpaceWizApp {
             ctx.request_repaint();
             // Roots become selectable before any filesystem statistics query.
             for index in 0..volumes.len() {
-                if volumes[index].capacity.is_some() {
+                if volumes[index].is_network || volumes[index].capacity.is_some() {
                     continue;
                 }
                 if let Some(capacity) = volumes::capacity(&volumes[index].path) {
@@ -293,25 +317,107 @@ impl SpaceWizApp {
 
     fn volume_buttons(&mut self, ui: &mut egui::Ui) {
         let mut selected = None;
-        let card_width = 224.0_f32.min(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            for volume in &self.volumes {
-                if volume_card(ui, volume, card_width).clicked() {
-                    selected = Some(volume.path.clone());
-                }
-            }
-        });
-        if let Some(path) = selected {
-            self.start_scan(path);
-        }
+        let mut removed = None;
+        ui.label(RichText::new("Drives and volumes").strong());
         if self.volume_discovery.is_some() && self.volumes.is_empty() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Finding volumes…");
             });
-        } else if self.volumes.is_empty() {
-            ui.label(RichText::new("Use New scan to enter a drive or network path.").color(MUTED));
+        } else if self.volumes.iter().any(|volume| !volume.is_network) {
+            volume_group(ui, "local_drives", 132.0, |ui, width| {
+                for volume in self.volumes.iter().filter(|volume| !volume.is_network) {
+                    if volume_card(ui, volume, width).clicked() {
+                        selected = Some(volume.path.clone());
+                    }
+                }
+            });
+        } else {
+            ui.weak("No local drives found.");
         }
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Network drives").strong());
+            if ui.button("Add network location").clicked() {
+                self.network_draft = Some(NetworkLocationDraft {
+                    focus_path: true,
+                    ..Default::default()
+                });
+            }
+        });
+        if self.network_drives.is_empty() {
+            ui.weak("Mapped and saved network locations appear here.");
+        } else {
+            volume_group(ui, "network_drives", 170.0, |ui, width| {
+                for card in &self.network_drives {
+                    let response = volume_card(ui, &card.volume, width);
+                    if response.clicked() {
+                        selected = Some(card.volume.path.clone());
+                    }
+                    if let Some(path) = &card.saved_shortcut {
+                        remove_shortcut_menu(&response, path, &mut removed);
+                    }
+                }
+            });
+            if !self.network_locations.locations().is_empty() {
+                ui.weak("Right-click a saved location to remove its shortcut.");
+            }
+        }
+        if let Some(path) = removed {
+            self.network_notice = self.network_locations.remove(&path).err();
+            if self.network_notice.is_none() {
+                self.refresh_network_drives();
+            }
+        }
+        if let Some(message) = self
+            .network_notice
+            .as_deref()
+            .or(self.network_locations.warning())
+        {
+            ui.colored_label(Color32::from_rgb(244, 186, 114), message);
+        }
+        if let Some(path) = selected {
+            self.start_scan(path);
+        }
+    }
+
+    fn refresh_network_drives(&mut self) {
+        let mut cards: Vec<_> = self
+            .volumes
+            .iter()
+            .filter(|volume| volume.is_network)
+            .cloned()
+            .map(|volume| NetworkDriveCard {
+                volume,
+                saved_shortcut: None,
+            })
+            .collect();
+        let discovered = cards.len();
+        for path in self.network_locations.locations() {
+            if let Some(card) = cards[..discovered]
+                .iter_mut()
+                .find(|card| volume_matches(&card.volume, path))
+            {
+                card.saved_shortcut = Some(path.clone());
+            } else {
+                cards.push(NetworkDriveCard {
+                    volume: Volume {
+                        label: path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into(),
+                        path: path.clone(),
+                        capacity: None,
+                        is_network: true,
+                        network_path: None,
+                    },
+                    saved_shortcut: Some(path.clone()),
+                });
+            }
+        }
+        self.network_drives = cards;
     }
 
     fn set_scan(&mut self, path: PathBuf, scan: ScanHandle) {
@@ -319,6 +425,8 @@ impl SpaceWizApp {
             scan.cancel();
         }
         self.path_input = path.to_string_lossy().into_owned();
+        self.scan_path_error = None;
+        self.network_draft = None;
         self.recent.retain(|previous| previous != &path);
         self.recent.insert(0, path.clone());
         self.recent.truncate(5);
@@ -576,8 +684,9 @@ impl SpaceWizApp {
             .collapsible(false)
             .resizable(true)
             .default_width(510.0)
+            .max_height((ctx.content_rect().height() - 70.0).max(240.0))
+            .vscroll(true)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Drives and volumes").strong());
                 self.volume_buttons(ui);
                 ui.add_space(12.0);
                 ui.separator();
@@ -623,6 +732,9 @@ impl SpaceWizApp {
                         .desired_width(f32::INFINITY)
                         .hint_text("Enter a location"),
                 );
+                if response.changed() {
+                    self.scan_path_error = None;
+                }
                 let submit =
                     response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 let valid = !self.path_input.trim().is_empty();
@@ -631,14 +743,21 @@ impl SpaceWizApp {
                     .clicked()
                     || (valid && submit)
                 {
-                    self.start_scan(PathBuf::from(self.path_input.trim()));
+                    self.scan_entered_path();
+                }
+                if let Some(message) = &self.scan_path_error {
+                    ui.colored_label(Color32::from_rgb(244, 186, 114), message);
                 }
                 if !self.recent.is_empty() {
                     ui.add_space(14.0);
                     ui.label(RichText::new("Recent locations").size(12.0).color(MUTED));
                     let mut selected = None;
                     for path in &self.recent {
-                        if ui.button(path.display().to_string()).clicked() {
+                        if ui
+                            .add(egui::Button::new(path.display().to_string()).truncate())
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
                             selected = Some(path.clone());
                         }
                     }
@@ -648,6 +767,96 @@ impl SpaceWizApp {
                 }
             });
         self.show_scan_dialog &= open;
+    }
+
+    fn scan_entered_path(&mut self) {
+        let input = self.path_input.trim();
+        if input
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("smb://"))
+        {
+            self.scan_path_error = validate_location(input).err();
+        } else if !input.is_empty() {
+            self.start_scan(PathBuf::from(input));
+        }
+    }
+
+    fn network_location_dialog(&mut self, ctx: &egui::Context) {
+        let Some(draft) = &mut self.network_draft else {
+            return;
+        };
+        let modal = egui::Modal::new(egui::Id::new("add_network_location")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.0).clamp(240.0, 460.0));
+            ui.heading("Add network location");
+            let (help, example) = if cfg!(target_os = "windows") {
+                (
+                    "Enter the UNC path of a share you can open in File Explorer.",
+                    r"\\NAS\Photos",
+                )
+            } else if cfg!(target_os = "macos") {
+                (
+                    "Connect to the share in Finder, then enter its mounted folder.",
+                    "/Volumes/Photos",
+                )
+            } else {
+                (
+                    "Mount the share in your desktop or operating system, then enter its folder.",
+                    "/mnt/nas/photos",
+                )
+            };
+            ui.label(help);
+            let field = ui.add(
+                control_text_edit(ui, &mut draft.path)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(example),
+            );
+            if draft.focus_path {
+                field.request_focus();
+                draft.focus_path = false;
+            }
+            if field.changed() {
+                draft.error = None;
+            }
+            if let Some(error) = &draft.error {
+                ui.colored_label(Color32::from_rgb(244, 186, 114), error);
+            }
+            let submitted =
+                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let valid = !draft.path.trim().is_empty();
+            let mut save = valid && submitted;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                save |= ui
+                    .add_enabled(valid, egui::Button::new("Save location"))
+                    .clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+            (save, cancel)
+        });
+        let (save, cancel) = modal.inner;
+        if cancel || modal.should_close() {
+            self.network_draft = None;
+        } else if save {
+            let result = validate_location(&draft.path).and_then(|path| {
+                if self
+                    .volumes
+                    .iter()
+                    .any(|volume| volume.is_network && volume_matches(volume, &path))
+                {
+                    Err("This location is already listed under Network drives.".to_owned())
+                } else {
+                    self.network_locations.add(&draft.path)
+                }
+            });
+            match result {
+                Ok(()) => {
+                    self.network_notice = None;
+                    self.network_draft = None;
+                    self.refresh_network_drives();
+                }
+                Err(error) => draft.error = Some(error),
+            }
+        }
     }
 
     fn rescan(&mut self) {
@@ -804,7 +1013,7 @@ impl SpaceWizApp {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "Choose a drive to explore its files, or use New scan for a folder.",
+                            "Choose a drive or network share, or use New scan for a folder.",
                         )
                         .size(15.0)
                         .color(MUTED),
@@ -816,7 +1025,11 @@ impl SpaceWizApp {
                         ui.label(RichText::new("Recent locations").size(12.0).color(MUTED));
                         let mut selected = None;
                         for path in &self.recent {
-                            if ui.button(path.display().to_string()).clicked() {
+                            if ui
+                                .add(egui::Button::new(path.display().to_string()).truncate())
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
                                 selected = Some(path.clone());
                             }
                         }
@@ -1479,11 +1692,13 @@ impl eframe::App for SpaceWizApp {
 
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root_ui.ctx().clone();
+        let mut volumes_updated = false;
         if let Some(receiver) = &self.volume_discovery {
             loop {
                 match receiver.try_recv() {
                     Ok(volumes) => {
                         self.volumes = volumes;
+                        volumes_updated = true;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.volume_discovery = None;
@@ -1495,6 +1710,9 @@ impl eframe::App for SpaceWizApp {
                     }
                 }
             }
+        }
+        if volumes_updated {
+            self.refresh_network_drives();
         }
         if let Some(receiver) = &self.picker {
             match receiver.try_recv() {
@@ -1524,17 +1742,24 @@ impl eframe::App for SpaceWizApp {
                 }
             }
         }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+        let location_modal_closed = self.network_draft.is_none();
+        if location_modal_closed
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::O))
+        {
             self.show_scan_dialog = true;
         }
-        if self.workspace == Workspace::Explorer
+        if location_modal_closed
+            && self.workspace == Workspace::Explorer
             && self.scan.is_some()
             && !self.show_scan_dialog
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
         {
             self.finder.open();
         }
-        if self.workspace == Workspace::Explorer && !self.finder.is_open() && !self.show_scan_dialog
+        if location_modal_closed
+            && self.workspace == Workspace::Explorer
+            && !self.finder.is_open()
+            && !self.show_scan_dialog
         {
             if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
                 self.rescan();
@@ -1556,9 +1781,13 @@ impl eframe::App for SpaceWizApp {
                 self.up();
             }
         }
-        if self.show_scan_dialog && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if location_modal_closed
+            && self.show_scan_dialog
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
             self.show_scan_dialog = false;
-        } else if self.workspace == Workspace::Explorer
+        } else if location_modal_closed
+            && self.workspace == Workspace::Explorer
             && !self.finder.is_open()
             && ctx.input(|input| input.key_pressed(egui::Key::Escape))
         {
@@ -1587,6 +1816,7 @@ impl eframe::App for SpaceWizApp {
                 }
             });
         self.scan_dialog(ctx);
+        self.network_location_dialog(ctx);
         if self.workspace == Workspace::Explorer {
             let result = self
                 .scan
@@ -1636,12 +1866,48 @@ fn sort_entries(entries: &mut [Entry]) {
     entries.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
 }
 
+fn volume_group(
+    ui: &mut egui::Ui,
+    id: &str,
+    max_height: f32,
+    add_cards: impl FnOnce(&mut egui::Ui, f32),
+) {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let width = 224.0_f32.min(ui.available_width());
+            ui.horizontal_wrapped(|ui| add_cards(ui, width));
+        });
+}
+
+fn volume_matches(volume: &Volume, path: &Path) -> bool {
+    same_location(&volume.path, path)
+        || volume
+            .network_path
+            .as_deref()
+            .is_some_and(|target| same_location(target, path))
+}
+
+fn remove_shortcut_menu(response: &egui::Response, path: &Path, removed: &mut Option<PathBuf>) {
+    response.context_menu(|ui| {
+        if ui.button("Remove saved shortcut").clicked() {
+            *removed = Some(path.to_owned());
+            ui.close();
+        }
+    });
+}
+
 fn volume_card(ui: &mut egui::Ui, volume: &Volume, width: f32) -> egui::Response {
     let response = ui.add_sized(
-        [width, 106.0],
+        [width, if volume.is_network { 78.0 } else { 106.0 }],
         egui::Button::new("").fill(PANEL).corner_radius(10),
     );
     let rect = response.rect;
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
     let painter = ui.painter().with_clip_rect(rect.shrink(8.0));
     if response.hovered() || response.has_focus() {
         ui.painter().rect_stroke(
@@ -1654,7 +1920,11 @@ fn volume_card(ui: &mut egui::Ui, volume: &Volume, width: f32) -> egui::Response
     icons::draw(
         &painter,
         egui::Rect::from_min_size(rect.min + Vec2::new(16.0, 17.0), Vec2::splat(24.0)),
-        Icon::Drive,
+        if volume.is_network {
+            Icon::Network
+        } else {
+            Icon::Drive
+        },
         ACCENT,
     );
     let label = if volume.label.ends_with(':') {
@@ -1671,14 +1941,15 @@ fn volume_card(ui: &mut egui::Ui, volume: &Volume, width: f32) -> egui::Response
     title.wrap.max_rows = 1;
     let title = painter.layout_job(title);
     painter.galley(rect.min + Vec2::new(52.0, 19.0), title, TEXT);
-    let capacity_text = volume.capacity.map(|capacity| {
+    let capacity = volume.capacity.filter(|_| !volume.is_network);
+    let capacity_text = capacity.map(|capacity| {
         format!(
             "{} free of {}",
             format_bytes(capacity.free),
             format_bytes(capacity.total)
         )
     });
-    if let Some(capacity) = volume.capacity {
+    if let Some(capacity) = capacity {
         painter.text(
             rect.min + Vec2::new(16.0, 54.0),
             Align2::LEFT_TOP,
@@ -1697,6 +1968,20 @@ fn volume_card(ui: &mut egui::Ui, volume: &Volume, width: f32) -> egui::Response
             Vec2::new(bar.width() * used.clamp(0.0, 1.0) as f32, bar.height()),
         );
         painter.rect_filled(fill, 3, ACCENT);
+    } else if volume.is_network {
+        let target = volume.network_path.as_deref().unwrap_or(&volume.path);
+        let mut detail = egui::text::LayoutJob::simple(
+            target.to_string_lossy().into_owned(),
+            FontId::proportional(12.0),
+            MUTED,
+            (width - 32.0).max(0.0),
+        );
+        detail.wrap.max_rows = 1;
+        painter.galley(
+            rect.min + Vec2::new(16.0, 49.0),
+            painter.layout_job(detail),
+            MUTED,
+        );
     } else {
         painter.text(
             rect.min + Vec2::new(16.0, 64.0),
@@ -1707,11 +1992,19 @@ fn volume_card(ui: &mut egui::Ui, volume: &Volume, width: f32) -> egui::Response
         );
     }
     let description = format!(
-        "Scan entire volume {}{}",
+        "Scan {} {}{}",
+        if volume.is_network {
+            "network location"
+        } else {
+            "entire volume"
+        },
         volume.path.display(),
-        capacity_text
-            .map(|text| format!(" · {text}"))
-            .unwrap_or_default()
+        volume
+            .network_path
+            .as_ref()
+            .map(|path| format!(" · {}", path.display()))
+            .or_else(|| capacity_text.map(|text| format!(" · {text}")))
+            .unwrap_or_default(),
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &description)
@@ -2511,6 +2804,217 @@ mod volume_card_tests {
         output.shapes.iter().any(|shape| matches!(&shape.shape, egui::epaint::Shape::Text(shape) if shape.galley.text() == text))
     }
 
+    fn visible_label(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        output.shapes.iter().find_map(|shape| {
+            let egui::epaint::Shape::Text(label) = &shape.shape else {
+                return None;
+            };
+            let center = label.pos + label.galley.rect.center().to_vec2();
+            (label.galley.text() == text && shape.clip_rect.contains(center)).then_some(center)
+        })
+    }
+
+    fn pointer_click(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn compact_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(790.0, 540.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compact_picker_keeps_network_add_available_with_many_drives() {
+        let ctx = egui::Context::default();
+        let mut app = SpaceWizApp::new(&ctx, None);
+        app.volume_discovery = None;
+        app.show_scan_dialog = true;
+        app.volumes = (0..20)
+            .map(|index| Volume {
+                label: format!("A long drive label extending beyond its card {index}"),
+                path: PathBuf::from(format!("fixture-drive-{index}")),
+                capacity: None,
+                is_network: index >= 10,
+                network_path: None,
+            })
+            .collect();
+        app.refresh_network_drives();
+        let draw = |app: &mut SpaceWizApp, events| {
+            ctx.run_ui(compact_input(events), |_| {
+                app.scan_dialog(&ctx);
+                app.network_location_dialog(&ctx);
+            })
+        };
+        draw(&mut app, Vec::new());
+        let output = draw(&mut app, Vec::new());
+        let local = visible_label(&output, "Drives and volumes").unwrap();
+        let network = visible_label(&output, "Network drives").unwrap();
+        let add = visible_label(&output, "Add network location").unwrap();
+        assert!(local.y < network.y);
+        assert!((network.y - add.y).abs() <= 2.0);
+        assert!(add.x < 790.0 && add.y < 540.0);
+        for pressed in [true, false] {
+            draw(&mut app, pointer_click(add, pressed));
+        }
+        assert!(app.show_scan_dialog);
+        assert!(app.network_draft.is_some());
+        assert!(app.scan.is_none());
+    }
+
+    #[test]
+    fn network_card_scans_its_path_and_manual_smb_urls_show_help() {
+        use std::{fs, time::SystemTime};
+
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "spacewiz-network-card-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = SpaceWizApp::new(&ctx, None);
+        app.volume_discovery = None;
+        app.path_input = "SMB://nas/photos".to_owned();
+        app.scan_entered_path();
+        assert!(app.scan.is_none());
+        assert!(app.scan_path_error.is_some());
+        app.volumes = vec![
+            Volume {
+                label: "Photos fixture".to_owned(),
+                path: path.clone(),
+                capacity: None,
+                is_network: true,
+                network_path: None,
+            },
+            Volume {
+                label: "Local disk fixture".to_owned(),
+                path: path.join("unused"),
+                capacity: None,
+                is_network: false,
+                network_path: None,
+            },
+        ];
+        app.refresh_network_drives();
+        let draw = |app: &mut SpaceWizApp, events| {
+            ctx.run_ui(compact_input(events), |ui| app.volume_buttons(ui))
+        };
+        let output = draw(&mut app, Vec::new());
+        let local = visible_label(&output, "Local disk fixture").unwrap();
+        let network = visible_label(&output, "Photos fixture").unwrap();
+        assert!(local.y < network.y);
+        for pressed in [true, false] {
+            draw(&mut app, pointer_click(network, pressed));
+        }
+        let scan = app.scan.as_ref().unwrap();
+        scan.wait();
+        assert!(same_location(&scan.tree.read().unwrap().root, &path));
+        assert!(app.scan_path_error.is_none());
+        fs::remove_dir(&path).unwrap();
+    }
+
+    #[test]
+    fn saved_location_adds_without_scanning_and_merges_with_a_mapped_drive() {
+        use std::{fs, time::SystemTime};
+
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let settings = std::env::temp_dir().join(format!(
+            "spacewiz-network-setting-{}-{unique}",
+            std::process::id()
+        ));
+        let ctx = egui::Context::default();
+        let mut app = SpaceWizApp::new(&ctx, None);
+        app.volume_discovery = None;
+        app.volumes.clear();
+        app.network_locations = NetworkLocations::from_settings_directory(settings.clone());
+        app.refresh_network_drives();
+        let draw = |app: &mut SpaceWizApp, events| {
+            ctx.run_ui(compact_input(events), |ui| {
+                app.volume_buttons(ui);
+                app.network_location_dialog(&ctx);
+            })
+        };
+        let output = draw(&mut app, Vec::new());
+        let add = visible_label(&output, "Add network location").unwrap();
+        for pressed in [true, false] {
+            draw(&mut app, pointer_click(add, pressed));
+        }
+        let path = if cfg!(target_os = "windows") {
+            r"\\FixtureNas\Photos"
+        } else {
+            "/mnt/fixture-nas/photos"
+        };
+        let output = draw(&mut app, vec![egui::Event::Text(path.to_owned())]);
+        let save = visible_label(&output, "Save location").unwrap();
+        for pressed in [true, false] {
+            draw(&mut app, pointer_click(save, pressed));
+        }
+        assert!(app.network_draft.is_none());
+        assert!(app.scan.is_none());
+        let [saved] = app.network_locations.locations() else {
+            panic!("expected one saved path");
+        };
+        assert!(same_location(saved, Path::new(path)));
+        assert_eq!(app.network_drives.len(), 1);
+        app.volumes.push(Volume {
+            label: "Mapped photos fixture".to_owned(),
+            path: PathBuf::from("fixture-mapped-drive"),
+            capacity: None,
+            is_network: true,
+            network_path: Some(saved.clone()),
+        });
+        app.refresh_network_drives();
+        assert_eq!(app.network_drives.len(), 1);
+        let output = draw(&mut app, Vec::new());
+        let mapped = visible_label(&output, "Mapped photos fixture").unwrap();
+        for pressed in [true, false] {
+            draw(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(mapped),
+                    egui::Event::PointerButton {
+                        pos: mapped,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let output = draw(&mut app, Vec::new());
+        let remove = visible_label(&output, "Remove saved shortcut").unwrap();
+        for pressed in [true, false] {
+            draw(&mut app, pointer_click(remove, pressed));
+        }
+        assert!(app.network_locations.locations().is_empty());
+        assert!(app.network_drives[0].saved_shortcut.is_none());
+        assert_eq!(app.network_drives.len(), 1);
+        assert!(app.scan.is_none());
+        for file in fs::read_dir(&settings).unwrap() {
+            fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        fs::remove_dir(&settings).unwrap();
+    }
+
     #[test]
     fn drive_card_is_selectable_before_and_after_capacity_arrives() {
         let ctx = egui::Context::default();
@@ -2518,6 +3022,8 @@ mod volume_card_tests {
             label: "C:".into(),
             path: PathBuf::from("C:\\"),
             capacity: None,
+            is_network: false,
+            network_path: None,
         };
         let (output, initial_rect, _) = draw(&ctx, &volume, Vec::new());
         assert!(has_text(&output, "C:\\"));

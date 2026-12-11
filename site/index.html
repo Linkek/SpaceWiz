@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101818">
+  <title>SpaceWiz – Disk Space Analyzer for Windows, macOS &amp; Linux</title>
+  <meta name="description" content="Find what is using your disk space with SpaceWiz, a free visual disk space analyzer for Windows, macOS, and Linux. Inspect folders, review caches, and manage apps.">
+  <meta name="robots" content="index,follow,max-image-preview:large">
+  <link rel="canonical" href="https://linkek.github.io/SpaceWiz/">
+  <link rel="icon" type="image/svg+xml" href="assets/spacewiz.svg">
+  <link rel="apple-touch-icon" href="assets/spacewiz.png">
+  <link rel="stylesheet" href="assets/site.css">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="SpaceWiz">
+  <meta property="og:title" content="SpaceWiz – Disk Space Analyzer for Windows, macOS &amp; Linux">
+  <meta property="og:description" content="Find what is using your disk space with SpaceWiz, a free visual disk space analyzer for Windows, macOS, and Linux. Inspect folders, review caches, and manage apps.">
+  <meta property="og:url" content="https://linkek.github.io/SpaceWiz/">
+  <meta property="og:image" content="https://linkek.github.io/SpaceWiz/assets/social-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="SpaceWiz disk space analyzer for Windows, macOS, and Linux beside a teal treemap.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="SpaceWiz – Disk Space Analyzer for Windows, macOS &amp; Linux">
+  <meta name="twitter:description" content="Find what is using your disk space with SpaceWiz, a free visual disk space analyzer for Windows, macOS, and Linux. Inspect folders, review caches, and manage apps.">
+  <meta name="twitter:image" content="https://linkek.github.io/SpaceWiz/assets/social-card.png">
+  <meta name="twitter:image:alt" content="SpaceWiz disk space analyzer for Windows, macOS, and Linux beside a teal treemap.">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "SpaceWiz",
+    "url": "https://linkek.github.io/SpaceWiz/",
+    "description": "Find what is using your disk space with SpaceWiz, a free visual disk space analyzer for Windows, macOS, and Linux. Inspect folders, review caches, and manage apps.",
+    "image": "https://linkek.github.io/SpaceWiz/assets/social-card.png",
+    "operatingSystem": ["Windows", "macOS", "Linux"],
+    "applicationCategory": "UtilitiesApplication",
+    "softwareVersion": "0.3.1",
+    "license": "https://github.com/Linkek/SpaceWiz/blob/main/LICENSE",
+    "downloadUrl": "https://github.com/Linkek/SpaceWiz/releases/latest",
+    "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD", "url": "https://github.com/Linkek/SpaceWiz/releases/latest"}
+  }
+  </script>
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="nav shell" aria-label="Main navigation">
+      <a class="brand" href="#" aria-label="SpaceWiz home"><img src="assets/spacewiz.svg" width="34" height="34" alt=""><span>SpaceWiz</span></a>
+      <div class="nav-links">
+        <a class="desktop-nav" href="#how-it-works">How it works</a>
+        <a class="desktop-nav" href="#tools">Tools</a>
+        <a href="https://github.com/Linkek/SpaceWiz">GitHub</a>
+        <a class="nav-download" href="#download">Download</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero shell" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow">The native disk space analyzer</p>
+        <h1 id="hero-title">Find what’s<br> taking up<br> <span>space.</span></h1>
+        <p class="hero-description">Scan a drive, follow the biggest blocks, and get straight to the files behind them.</p>
+        <div class="hero-actions"><a class="button primary" href="#download">Get SpaceWiz</a><a class="text-link" href="#demo">Try the map</a></div>
+        <p class="availability">Free download <span aria-hidden="true">·</span> Windows, macOS &amp; Linux</p>
+      </div>
+
+      <figure class="hero-visual" id="demo" aria-labelledby="demo-caption">
+        <div class="app-window">
+          <div class="window-bar"><span class="window-brand"><img src="assets/spacewiz.svg" alt="" width="23" height="23">SpaceWiz</span><span class="window-workspace">Explorer</span><span class="preview-label">Explorer preview</span></div>
+          <div class="demo-toolbar">
+            <button type="button" class="demo-back" id="demo-back" disabled aria-label="Go back to the parent demo folder">Back</button>
+            <div class="demo-location"><span class="demo-path" id="demo-path" tabindex="-1">Demo drive</span><span id="demo-summary">80 GB · 5 folders</span></div>
+            <span class="map-label">Map</span>
+          </div>
+          <div class="treemap" id="treemap" role="group" aria-label="Illustrative disk usage map">
+            <a class="map-tile media" href="#how-it-works"><span class="tile-name">Media</span><span class="tile-size">32 GB</span><span class="tile-preview"><span>Video</span><span>Clips</span><span>Collection</span></span></a>
+            <a class="map-tile photos" href="#how-it-works"><span class="tile-name">Photos</span><span class="tile-size">20 GB</span><span class="tile-preview"><span>Trips</span><span>Studio</span></span></a>
+            <a class="map-tile projects" href="#how-it-works"><span class="tile-name">Projects</span><span class="tile-size">14 GB</span><span class="tile-preview"><span>Archive</span><span>Workspace</span></span></a>
+            <a class="map-tile downloads" href="#how-it-works"><span class="tile-name">Downloads</span><span class="tile-size">10 GB</span></a>
+            <a class="map-tile documents" href="#how-it-works"><span class="tile-name">Documents</span><span class="tile-size">4 GB</span></a>
+          </div>
+          <div class="demo-status" id="demo-status" aria-live="polite">Click a folder to expand it.</div>
+        </div>
+        <figcaption id="demo-caption">Demo uses illustrative files.</figcaption>
+      </figure>
+    </section>
+
+    <div class="platform-line shell" role="group" aria-label="Product details"><span>Built in Rust</span><span>Native desktop app</span><span>Live scan results</span><span>Read-only disk exploration</span></div>
+
+    <section class="explore-section shell section-space" id="how-it-works" aria-labelledby="explore-title">
+      <div class="section-intro"><h2 id="explore-title">The whole drive.<br> The exact file.</h2><p>Turn a wall of folders into a picture you can navigate. The larger the block, the more logical file space it represents.</p></div>
+      <div class="workflow">
+        <article><span class="workflow-mark scan-mark" aria-hidden="true"></span><div><h3>Start with a drive or folder</h3><p>Scan local drives, mapped Windows drives or UNC NAS shares, and mounted network shares on Linux or macOS. Save a network location for next time. Explore results while the scan runs.</p></div></article>
+        <article><span class="workflow-mark map-mark" aria-hidden="true"></span><div><h3>Go deeper, one click at a time</h3><p>Click a folder block to expand it. Breadcrumbs and Back bring you home. Switch to List for every entry, including empty files and skipped links.</p></div></article>
+        <article><span class="workflow-mark find-mark" aria-hidden="true"></span><div><h3>Put a name to that space</h3><p>Use Find to search the whole scan. Inspect a file, copy its path, or show it in your desktop file manager.</p><span class="shortcut"><kbd>Ctrl</kbd><span>+</span><kbd>K</kbd><span>or</span><kbd>⌘</kbd><span>+</span><kbd>K</kbd><span>to find a file</span></span></div></article>
+      </div>
+    </section>
+
+    <section class="tools-section section-space" id="tools" aria-labelledby="tools-title">
+      <div class="shell">
+        <div class="tools-heading"><h2 id="tools-title">Review caches.<br> Manage installed apps.</h2></div>
+        <div class="tools-grid">
+          <article class="tool-panel cleaner-panel">
+            <div class="tool-heading"><span class="tool-tag">Cleaner</span><h3>Choose which cache<br> files to clear.</h3><p>Preview recognized app caches and old temporary files. Filter the list, select the files, and review their paths before clearing them.</p></div>
+            <div class="cache-preview" role="group" aria-label="Illustrative cache preview">
+              <div><span class="sample-check" aria-hidden="true"></span><span>Browser caches<small>Recognized profiles</small></span><strong>2.4 GB</strong></div>
+              <div><span class="sample-check" aria-hidden="true"></span><span>Graphics caches<small>Shaders and thumbnails</small></span><strong>1.8 GB</strong></div>
+              <div><span class="sample-check" aria-hidden="true"></span><span>Temporary files<small>Old temporary data</small></span><strong>640 MB</strong></div>
+              <p>Illustrative preview · You choose the files.</p>
+            </div>
+            <p class="tool-note">Close affected apps first. Confirmed cleanup permanently deletes the selected files.</p>
+          </article>
+          <article class="tool-panel apps-panel">
+            <div class="tool-heading"><span class="tool-tag">Installed apps</span><h3>Spot which apps<br> use space.</h3><p>Search apps by name or publisher. Compare reported sizes, then review the removal action for each selected app.</p></div>
+            <div class="apps-preview" role="group" aria-label="Illustrative installed app entry"><span class="sample-app" aria-hidden="true">S</span><div><strong>Sample Studio</strong><span>Current user · Desktop app</span></div><span class="sample-app-size">4.2 GB<small>Reported size</small></span></div>
+            <p class="tool-note">Guided, one app at a time. An Uninstall action can begin removal immediately. Other entries open the system app manager.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="details-section shell section-space" aria-labelledby="details-title">
+      <div class="section-intro"><h2 id="details-title">Understand your<br> disk usage.</h2></div>
+      <div class="detail-list">
+        <article><h3>Links stay bounded</h3><p>Symlinks and Windows junctions are listed and skipped. Scan a target directly when you want to explore it. On Linux and macOS, scan mounted file systems separately.</p></article>
+        <article><h3>Clear about the numbers</h3><p>The map shows logical file sizes. Sparse or compressed files can occupy less disk space, and hard-linked names count separately.</p></article>
+        <article><h3>Keep moving through a scan</h3><p>Read errors are reported as the scan continues through accessible entries. Stop a scan and keep the partial results to explore.</p></article>
+      </div>
+    </section>
+
+    <section class="download-section section-space" id="download" aria-labelledby="download-title">
+      <div class="shell">
+        <div class="download-heading"><div><h2 id="download-title">Download SpaceWiz.</h2></div><p>Version <strong>0.3.1</strong><br>Free native app and terminal scanner.</p></div>
+        <div class="download-grid">
+          <article class="download-card"><span class="os-name">Windows</span><h3>Windows x64</h3><p>Extract the ZIP and open <code>spacewiz.exe</code>.</p><a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-pc-windows-msvc.zip">Download for Windows <span>ZIP</span></a></article>
+          <article class="download-card"><span class="os-name">macOS</span><h3>Apple Silicon</h3><p>For Macs with Apple M-series chips. Extract and open <code>SpaceWiz.app</code>.</p><a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-aarch64-apple-darwin.tar.gz">Download for Apple Silicon <span>TAR.GZ</span></a></article>
+          <article class="download-card"><span class="os-name">macOS</span><h3>Intel</h3><p>For Intel-based Macs. Extract and open <code>SpaceWiz.app</code>.</p><a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-apple-darwin.tar.gz">Download for Intel Mac <span>TAR.GZ</span></a></article>
+          <article class="download-card"><span class="os-name">Linux</span><h3>Linux x64</h3><p>Built on Ubuntu 24.04. Extract and run <code>./spacewiz</code>.</p><a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-unknown-linux-gnu.tar.gz">Download for Linux <span>TAR.GZ</span></a></article>
+        </div>
+        <div class="release-links"><a href="https://github.com/Linkek/SpaceWiz/releases/latest">Release notes</a><a href="https://github.com/Linkek/SpaceWiz/releases/latest/download/SHA256SUMS.txt">SHA-256 checksums</a><a href="https://github.com/Linkek/SpaceWiz#terminal-scanner">Terminal scanner</a></div>
+        <div class="setup-notes">
+          <details><summary>Opening the macOS download</summary><p>The macOS app bundles are unsigned and unnotarized. macOS may ask you to review the downloaded app before opening it. Follow Apple’s current guidance and only open a download you trust. <a href="https://support.apple.com/en-us/102445">Apple’s guide to opening downloaded apps</a></p></details>
+          <details><summary>Windows or Linux setup help</summary><p>If Windows reports a missing <code>VCRUNTIME140.dll</code>, install Microsoft’s Visual C++ x64 Redistributable. Linux needs a working OpenGL/EGL setup under Wayland or X11. If your desktop has no file picker portal, enter a path under New scan. <a href="https://github.com/Linkek/SpaceWiz#download">Read the setup notes</a></p></details>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="site-footer shell"><a class="brand" href="#"><img src="assets/spacewiz.svg" width="30" height="30" alt=""><span>SpaceWiz</span></a><div><a href="https://github.com/Linkek/SpaceWiz">Source on GitHub</a><a href="https://github.com/Linkek/SpaceWiz/issues">Report an issue</a><a href="https://github.com/Linkek/SpaceWiz/blob/main/LICENSE">License</a></div><p class="license-note">Free to use, fork and share. Selling SpaceWiz or its forks is prohibited.</p></footer>
+</body>
+</html>

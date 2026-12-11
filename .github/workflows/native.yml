@@ -3,6 +3,13 @@ name: Native desktop
 on:
   push:
     branches: ['**']
+    paths-ignore:
+      - 'docs/**'
+      - 'site/**'
+      - '.fleet/**'
+      - 'AGENTS.md'
+      - 'README.md'
+      - '.github/workflows/pages.yml'
   pull_request:
   workflow_dispatch:
 
@@ -75,20 +82,27 @@ jobs:
           grep -Fx 'apparent_bytes=8' <<< "$result"
           grep -Fx 'errors=0' <<< "$result"
           "$scanner" --version
+      - name: Generate third-party notices
+        shell: bash
+        run: |
+          python_command=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python_command=python; fi
+          "$python_command" scripts/generate-third-party-notices.py --target "${{ matrix.target }}" --output THIRD-PARTY-NOTICES.txt
       - name: Package Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Compress-Archive -LiteralPath 'target/${{ matrix.target }}/release/spacewiz.exe', 'target/${{ matrix.target }}/release/spacewiz-scan.exe' -DestinationPath 'dist/spacewiz-${{ matrix.target }}.zip'
+          Compress-Archive -LiteralPath 'target/${{ matrix.target }}/release/spacewiz.exe', 'target/${{ matrix.target }}/release/spacewiz-scan.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt' -DestinationPath 'dist/spacewiz-${{ matrix.target }}.zip'
       - name: Package Linux executables
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist package/share/applications package/share/icons/hicolor/scalable/apps
           cp "target/${{ matrix.target }}/release/spacewiz" "target/${{ matrix.target }}/release/spacewiz-scan" package/
+          cp LICENSE THIRD-PARTY-NOTICES.txt package/
           cp assets/org.spacewiz.SpaceWiz.desktop package/share/applications/
           cp assets/spacewiz.svg package/share/icons/hicolor/scalable/apps/org.spacewiz.SpaceWiz.svg
-          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C package spacewiz spacewiz-scan share
+          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C package spacewiz spacewiz-scan LICENSE THIRD-PARTY-NOTICES.txt share
       - name: Package macOS application
         if: runner.os == 'macOS'
         run: |
@@ -107,6 +121,9 @@ jobs:
           (contents / "MacOS").mkdir(parents=True)
           (contents / "Resources").mkdir()
           shutil.copy2("assets/spacewiz.icns", contents / "Resources/SpaceWiz.icns")
+          for notice in ("LICENSE", "THIRD-PARTY-NOTICES.txt"):
+              shutil.copy2(notice, Path("package") / notice)
+              shutil.copy2(notice, contents / "Resources" / notice)
           release = Path("target/${{ matrix.target }}/release")
           shutil.copy2(release / "spacewiz", contents / "MacOS/spacewiz")
           shutil.copy2(release / "spacewiz-scan", "package/spacewiz-scan")
@@ -126,7 +143,7 @@ jobs:
           PY
           plutil -lint package/SpaceWiz.app/Contents/Info.plist
           mkdir -p dist
-          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C package SpaceWiz.app spacewiz-scan
+          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C package SpaceWiz.app spacewiz-scan LICENSE THIRD-PARTY-NOTICES.txt
       - name: Upload portable build
         uses: actions/upload-artifact@v7
         with:

@@ -1,0 +1,5 @@
+# Robots directives apply when this file is served at the hostname root.
+User-agent: *
+Disallow:
+
+Sitemap: https://linkek.github.io/SpaceWiz/sitemap.xml

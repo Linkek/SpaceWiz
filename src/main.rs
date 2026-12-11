@@ -10,6 +10,7 @@ mod file_manager;
 mod finder;
 mod icons;
 mod installed;
+mod network_locations;
 mod treemap;
 mod volumes;
 #[cfg(target_os = "windows")]

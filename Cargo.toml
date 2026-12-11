@@ -4,6 +4,9 @@ version = "0.3.1"
 edition = "2024"
 default-run = "spacewiz"
 description = "A native disk-space explorer with a live interactive treemap"
+license-file = "LICENSE"
+repository = "https://github.com/Linkek/SpaceWiz"
+homepage = "https://linkek.github.io/SpaceWiz/"
 
 [features]
 default = ["desktop"]
@@ -53,6 +56,7 @@ windows = { version = "0.62", optional = true, features = [
 ] }
 windows-sys = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",

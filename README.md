@@ -1,27 +1,41 @@
-# SpaceWiz ✨
+<h1 align="center">SpaceWiz</h1>
+<p align="center"><strong>Find what’s taking up space.</strong></p>
+<p align="center">
+  Scan a whole drive. Click the biggest block. See what’s inside.<br>
+  A native Rust desktop app for Windows, Linux, and macOS.
+</p>
+<p align="center">
+  <a href="https://github.com/Linkek/SpaceWiz/releases/latest"><strong>Download SpaceWiz</strong></a>
+  · <a href="https://linkek.github.io/SpaceWiz/">Try the disk map demo</a>
+  · <a href="#keyboard-shortcuts">Keyboard shortcuts</a>
+</p>
+<p align="center">
+  <img src="site/assets/social-card.png" width="720" alt="SpaceWiz disk space analyzer for Windows, macOS, and Linux, illustrated with a teal disk map.">
+</p>
 
-**Find the folders that ate your free space.** SpaceWiz is a native Rust disk explorer for Windows, Linux, and macOS. Scan a drive, follow the biggest block into its folder, and jump straight to the file in your desktop file manager. Use **Cleaner** to review old caches by app and **Installed apps** to see what’s installed and choose what to uninstall.
-
-[Download SpaceWiz](https://github.com/Linkek/SpaceWiz/releases/latest) · [Explore your disk](#get-started) · [Review caches](#review-caches) · [Manage installed apps](#manage-installed-apps) · [Terminal scanner](#terminal-scanner)
-
-![SpaceWiz showing a full-window treemap with folder previews, breadcrumbs, and Map and List tabs](docs/spacewiz-map.png)
+| [Explorer](#explore-a-drive) | [Cleaner](#review-caches) | [Installed apps](#manage-installed-apps) |
+| --- | --- | --- |
+| Follow large folders and files in a live, nested disk map. | Preview old cache files and choose what to clear. | Compare app sizes and review how each app can be removed. |
 
 ## Download
 
-Pick your archive from the [latest release](https://github.com/Linkek/SpaceWiz/releases/latest). Each one includes the desktop app and `spacewiz-scan` for the terminal.
+Every archive contains the desktop app and the [terminal scanner](#terminal-scanner). Pick yours or browse the [latest release](https://github.com/Linkek/SpaceWiz/releases/latest) for release notes.
 
-| System | Archive | Start here |
+| Your computer | Download | After extracting |
 | --- | --- | --- |
-| Windows x64 | [Download ZIP](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-pc-windows-msvc.zip) | Extract the ZIP and open `spacewiz.exe`. |
-| Linux x64 | [Download TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-unknown-linux-gnu.tar.gz) | Extract it and run `./spacewiz` from the extracted directory. |
-| macOS Apple Silicon | [Download TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-aarch64-apple-darwin.tar.gz) | Extract it and open `SpaceWiz.app`. |
-| macOS Intel | [Download TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-apple-darwin.tar.gz) | Extract it and open `SpaceWiz.app`. |
+| Windows x64 | [ZIP](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-pc-windows-msvc.zip) | Open `spacewiz.exe`. |
+| Linux x64 | [TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-unknown-linux-gnu.tar.gz) | Run `./spacewiz`. |
+| Mac with Apple Silicon | [TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-aarch64-apple-darwin.tar.gz) | Open `SpaceWiz.app`. |
+| Mac with Intel | [TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-apple-darwin.tar.gz) | Open `SpaceWiz.app`. |
 
-If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/#latest-supported-redistributable-version).
+<details>
+<summary>Platform requirements and Linux app menu setup</summary>
 
-The Linux archive is built on Ubuntu 24.04. It needs a working OpenGL/EGL setup under Wayland or X11. You can enter a path under **New scan** on desktops without a file picker portal. On older distributions, you can build from source. The macOS bundles are unsigned and unnotarized. See [Apple’s guidance for opening downloaded apps](https://support.apple.com/en-us/102445) if macOS shows a prompt.
+- **Windows.** Vertical mouse wheel scrolling follows the Windows mouse setting. If the app reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/#latest-supported-redistributable-version).
+- **Linux.** The archive is built on Ubuntu 24.04 and uses OpenGL/EGL on Wayland or X11. If the file picker is unavailable, enter a location in **New scan**. Older distributions may need a [build from source](#build-from-source).
+- **macOS.** The bundles are unsigned and unnotarized. For a Gatekeeper prompt, see [Apple’s instructions for opening an app from an unidentified developer](https://support.apple.com/en-us/102445).
 
-On Linux, you can also add SpaceWiz to the desktop app menu. Run these commands from the extracted archive with `~/.local/bin` on your desktop session’s `PATH`.
+To add SpaceWiz to the Linux desktop app menu, run these commands from the extracted archive with `~/.local/bin` on your desktop session’s `PATH`.
 
 ```sh
 install -Dm755 spacewiz ~/.local/bin/spacewiz
@@ -29,66 +43,83 @@ install -Dm644 share/applications/org.spacewiz.SpaceWiz.desktop ~/.local/share/a
 install -Dm644 share/icons/hicolor/scalable/apps/org.spacewiz.SpaceWiz.svg ~/.local/share/icons/hicolor/scalable/apps/org.spacewiz.SpaceWiz.svg
 ```
 
-## Get started
+</details>
 
-1. **Pick a starting point.** Drive cards show available space when the system reports it. Click a drive to scan the entire volume. **New scan** also accepts a folder, a single file, or a network path. You can explore results as they arrive. **Stop scan** keeps what SpaceWiz has found.
-2. **Follow the space.** The area of each block shows its share of the folder’s bytes. Large blocks preview their contents. Click anywhere inside a folder to expand it one level. Click a file to see its size and location. **List** also shows empty files, links, and skipped mounts.
-3. **Move around.** Follow the breadcrumbs to an ancestor or use the Back and Forward arrows to retrace your route. Right-click a map block or list row for **Show in file manager** and **Copy path**. The arrow beside **More** opens the current folder in your file manager. **More** includes **Copy current folder path**. Linux desktops without item selection support open the containing directory.
-4. **Jump by name.** **Find** searches files and folders across the entire scan. Pick a result to open its folder or locate the file in the list. Use **Filter this folder** to narrow just the current view.
+## Explore a drive
 
-| Shortcut | Action |
-| --- | --- |
-| `Ctrl+O` / `Cmd+O` | Choose a drive, folder, or path |
-| `Ctrl+K` / `Cmd+K` | Find a file or folder anywhere in the scan |
-| `Ctrl+F` / `Cmd+F` | Filter the current folder |
-| `Alt+Left` / `Alt+Right` | Go back or forward |
-| `F5` | Rescan the starting drive or folder |
-| `Backspace` | Go up a folder when typing focus is clear |
-| `Esc` | Dismiss search or item details |
+1. **Start anywhere.** Click a drive card to scan the entire volume. The card shows free space when the system reports it. **New scan** also takes a folder, a single file, or a network path. Browse while the scan runs. **Stop scan** keeps the results you already have.
+2. **Follow the biggest block.** Each tile shows a file or folder’s share of the bytes in the current folder. Large folders preview their contents. Click anywhere in a folder tile to go one level deeper. Click a file for its size and location, or switch to **List** to see empty files, links, and skipped mounts.
+3. **Find it on disk.** Use **Find** to search the entire scan by name, or **Filter this folder** for the current folder only. Follow breadcrumbs or use the Back and Forward arrows to retrace your steps. Right-click a tile or row for **Show in file manager** and **Copy path**. Use the arrow beside **More** to open the current folder, or choose **Copy current folder path** in that menu. On Linux, file managers without a select-in-folder action open the containing directory.
+
+<p align="center">
+  <img src="docs/spacewiz-map.png" width="860" alt="Example disk map of a Demo Library. Media is the largest folder, with its video, audio, and photo tiles visible inside it.">
+</p>
+<p align="center"><em>Explorer disk map with an illustrative Demo Library.</em></p>
+
+### Scan a NAS or network share
+
+Open **Network drives** on the Explorer start screen or under **New scan**. Choose a mapped or mounted drive to scan it. For a share you use often, choose **Add network location** to save a shortcut. On Windows, enter a UNC path such as `\\NAS\Photos`. On macOS or Linux, connect to the share in your operating system first, then enter its mounted directory, such as `/Volumes/Photos` or `/mnt/nas/photos`.
+
+Click the saved shortcut to scan using your existing access. To scan once without saving, enter the path in **New scan**. Right-click a saved location and choose **Remove saved shortcut** to remove it from SpaceWiz.
+
+<details>
+<summary>What the scan measures</summary>
+
+Explorer reads directory entries and file metadata without opening file contents or elevating privileges. It reports access errors and continues where it can.
+
+- **Logical size** is the length of the files at their paths. Sparse or compressed files may occupy less space. Each name for a hard-linked file counts separately.
+- **Symlinks and Windows junctions** are listed and skipped. Scan a link’s target directly to explore it. On Linux and macOS, desktop scans stay on the starting filesystem. You can scan other mounted volumes separately.
+- **Scan time** depends on the drive, filesystem cache and directory tree. One Windows `C:\` scan found 2.44 million files in roughly 64 seconds. On the same machine, a separate 276,000-file scan took a median 3.4 seconds with eight workers and 18.1 seconds with one across three runs per mode.
+
+</details>
 
 ## Review caches
 
-1. Open **Cleaner** and choose the locations you want to inspect. Temporary folders are selected initially. Check individual locations or choose **Include all caches**. SpaceWiz discovers recognized locations for your account independently of any disk scan.
-2. Choose **Preview** to open the file list. On a wide window, click a source in the sidebar to inspect its files. In a narrower window, use the source menu above the list. Search by filename, path or source. **Select visible** selects all files that match the current filters, including rows below the fold. Each deletion checkbox starts empty. The footer tracks your selection across filters.
-3. Close the affected apps, check the files or sources you want to clear, and choose **Review deletion…**. The confirmation shows paths, total size and what may need rebuilding. **Confirmed cleanup permanently deletes the selected files and bypasses the Recycle Bin or Trash.**
+1. **Choose locations.** Open **Cleaner**. Recognized temporary folders start selected. Add individual cache locations or choose **Include all caches**. Cleaner discovers these sources independently of Explorer scans.
+2. **Preview the candidates.** Choose **Preview**. Filter files by filename, path or source. Use the source sidebar on a wide window or the source picker on a narrow one. Selection starts empty. **Select visible** includes every file matching your filters, including files below the fold. The footer tracks your selections across filters.
+3. **Check before deleting.** Close affected apps and choose **Review deletion…** to see the paths, sizes and what might be rebuilt. **Confirmed cleanup permanently deletes the selected files, bypassing the Recycle Bin or Trash.**
 
-Open **Preview details** to inspect files that could not be checked. **Partial preview** means the scan was interrupted or reached a limit. You can preview fewer sources to narrow the search.
+Cleaner checks recognized temporary and cache locations for nonempty regular files at least seven days old. It skips links and hard-linked files, keeps directories, and rechecks file identity before removal. On Linux and macOS, a changed file that requires recovery stops cleanup and shows its preserved path. Logical bytes can differ from the space recovered.
 
-SpaceWiz checks for nonempty regular files owned by your account and last modified at least seven days ago. It skips symlinks, junctions and files with multiple hard links, keeps the directories, and rechecks file identity before removal. On Linux and macOS, if a changed file needs recovery, cleanup stops and shows its preserved path. Logical bytes can differ from the disk space you regain.
+Open **Preview details** or **Partial preview** to see access issues, cancellation, or limits. For system files on Windows, **Windows storage settings** opens the platform’s own cleanup recommendations. [Microsoft’s guide to freeing drive space](https://support.microsoft.com/en-us/windows/experience/storage-filemanagement/free-up-drive-space-in-windows)
 
-| What you can preview | Examples |
+| Sources | Examples and details |
 | --- | --- |
-| Temporary files | Old `.tmp`, `.temp` and `.dmp` files directly inside recognized temporary folders |
-| Browser and desktop app caches | Chrome, Edge, Brave, Firefox, Codex Desktop, Claude Desktop, Discord and VS Code web or graphics caches, where recognized. Browser profiles appear separately. [Locations and sources](docs/cache-browser-sources.md) |
-| Graphics and thumbnails | Windows DirectX, NVIDIA, AMD and Intel shader caches, Windows Explorer thumbnails, and Linux Mesa and NVIDIA caches. Games can stutter while shaders recompile. [Locations and sources](docs/cache-graphics-sources.md) |
-| Developer tools | Claude Code installer downloads and staging, pip HTTP responses and NuGet HTTP caches. Clearing responses can require a network connection on the next build. [Locations and tool-managed alternatives](docs/cache-developer-sources.md) |
-| Media and launchers | Adobe-generated peak, conformed audio and media index files, Epic Games Launcher web caches, and supported Blender and GIMP thumbnail locations. [Locations and sources](docs/cache-other-sources.md) |
-
-Rules vary by OS and installation layout. Each rule names a specific cache location or filename pattern. Chat histories, credentials, offline web app storage, games, saves and source projects stay outside these rules. On Windows, **Windows storage settings** opens the system’s own cleanup recommendations for operating-system files. [Microsoft’s guide to freeing drive space](https://support.microsoft.com/en-us/windows/experience/storage-filemanagement/free-up-drive-space-in-windows)
+| Temporary files | Old `.tmp`, `.temp` and `.dmp` files directly inside recognized temporary folders. |
+| Browsers and desktop apps | Chrome, Edge, Brave, Firefox, Codex Desktop, Claude Desktop, Discord and VS Code caches where recognized. Browser profiles appear separately. [Browser and app cache locations](docs/cache-browser-sources.md) |
+| Graphics and thumbnails | DirectX, GPU shader caches, Windows Explorer thumbnails, and Linux Mesa and NVIDIA caches. Games can stutter while shaders recompile. [Graphics cache locations](docs/cache-graphics-sources.md) |
+| Developer tools | Claude Code installer files, pip HTTP responses and NuGet HTTP caches. Clearing responses can require downloads on the next build. [Developer cache locations](docs/cache-developer-sources.md) |
+| Media and launchers | Adobe-generated peak and media index files, Epic Games Launcher web caches, and supported Blender and GIMP thumbnail locations. [Media and launcher cache locations](docs/cache-other-sources.md) |
 
 ## Manage installed apps
 
-Open **Installed apps** to search by name or publisher and compare reported sizes. SpaceWiz loads app icons as you scroll. An app with no usable icon shows its initial. Check the apps you want to review, then choose **Review selected…**. Each app has its own action and confirmation in the review. An **Uninstall** button can start removal immediately. **Open system manager** hands control to the platform. Refresh the inventory when you return from an external uninstaller.
+Search by name or publisher, filter by source or scope, and sort by name or reported size. Installed apps displays native app icons when available and uses an initial when an icon is missing. Some apps lack size metadata or an installation record. Explorer can help find portable apps and measure their files.
 
-| System | Where apps come from | What happens when you act |
+Select apps and choose **Review selected…** to see the action for each one. Start each action individually. **Uninstall** can start removal immediately. **Open system manager** hands control to the platform. Refresh the list after an external uninstaller finishes.
+
+| System | Where apps come from | Available actions |
 | --- | --- | --- |
-| Windows | Registered desktop applications and current-user Microsoft Store/MSIX apps | Eligible MSI and vendor entries use their registered uninstallers. Eligible Store packages use Windows’ current-user removal API and may lose app-local data. Other entries open Installed apps in Settings. [Windows details](docs/apps-windows-sources.md) |
-| Linux | Flatpak applications, desktop Snaps and visible desktop launchers | Flatpak and Snap use their own removal mechanisms. Snap removal can remove app data. Other desktop entries use the installed software center where available. [Linux details](docs/apps-unix-sources.md#linux) |
-| macOS | App bundles in the system and user Applications folders | Eligible standalone bundles move to Trash. Grouped apps and apps with recognizable vendor uninstallers open in Finder for review. [macOS details](docs/apps-unix-sources.md#macos) |
+| Windows | Registered desktop apps and current-user Microsoft Store or MSIX apps | Eligible entries use a registered uninstaller or Windows’ current-user removal API. Store removal can delete app-local data. Other entries open Installed apps in Settings. [Windows details](docs/apps-windows-sources.md) |
+| Linux | Flatpak apps, desktop Snaps, and visible desktop launchers | Flatpak and Snap use their own removal mechanisms. Snap removal can remove app data. Other entries open the installed software center where available. [Linux details](docs/apps-unix-sources.md#linux) |
+| macOS | App bundles in system and user Applications folders | Eligible standalone bundles move to Trash. Grouped apps and recognized vendor uninstallers open in Finder for review. [macOS details](docs/apps-unix-sources.md#macos) |
 
-Some apps have no registered size, and portable executables can be absent from the installed list. Use **Explorer** to find them by their actual disk footprint.
+## Keyboard shortcuts
 
-## What the numbers mean
-
-- **Logical size** is the length of each file at its path. Compressed or sparse files can occupy less disk space, and each name for a hard-linked file counts separately.
-- **Symlinks and Windows junctions** are listed and skipped. To inspect the target, scan its path directly. On Linux and macOS, the desktop scan stays on its starting filesystem so you can scan mounted volumes separately.
-- **Scans are read-only.** SpaceWiz reads directory entries and metadata without opening file contents or elevating privileges. It reports access errors and continues with entries your account can read.
-
-### A run on a real disk
-
-A Windows `C:\` scan found **2.44 million files in about 64 seconds**, with 5,129 links skipped and 233 read errors recorded. In a separate scan of roughly 276,000 files on the same machine, eight SpaceWiz workers took a median **3.4 seconds** versus **18.1 seconds** with one worker across three runs per mode. Your time depends on storage, cache state, and the directory tree.
+| Key | Action |
+| --- | --- |
+| `Ctrl+O` or `Cmd+O` | Choose a drive, folder, or path |
+| `Ctrl+K` or `Cmd+K` | Find a file or folder anywhere in the scan |
+| `Ctrl+F` or `Cmd+F` | Focus the current-folder filter |
+| `Alt+Left` or `Alt+Right` | Go back or forward in Explorer |
+| `F5` | Rescan the starting location |
+| `Backspace` | Go up a folder when typing focus is clear |
+| `↑` or `↓`, then `Enter` | Move through Find results and choose one, or move through List rows and enter a folder |
+| `Home` or `End` | Jump to the first or last row in List |
+| `Esc` | Close Find, the location chooser, or Explorer item details |
 
 ## Terminal scanner
+
+Run `spacewiz-scan` from the extracted archive. Use one starting path per scan.
 
 ```powershell
 .\spacewiz-scan.exe 'C:\'
@@ -100,13 +131,13 @@ A Windows `C:\` scan found **2.44 million files in about 64 seconds**, with 5,12
 ./spacewiz-scan --cross-filesystems /mnt
 ```
 
-The output includes counts, apparent bytes, skipped entries, time to first results, and total elapsed time. The default worker count is automatic. Pass `--threads N` for 1–64 workers or `--help` for usage. On Linux and macOS, `--cross-filesystems` includes filesystems mounted below the scan path.
+Worker count is automatic by default. Use `--threads N` to choose 1–64 workers. On Linux and macOS, `--cross-filesystems` follows mounted filesystems within the starting path. See `--help` for all options.
 
-Exit code `0` means the scan completed with zero reported errors, `1` means a usage error, and `2` means some results may be missing. Scan totals go to standard output and individual read errors go to standard error.
+Standard output includes apparent bytes, file and directory counts, skipped links and mounts, elapsed time, and time to first results when available. Individual read errors go to standard error. Exit code `0` means the scan completed with zero reported errors, `1` means a usage error, and `2` means results may be incomplete.
 
 ## Build from source
 
-Install [stable Rust](https://rustup.rs/) and the platform build tools. Use the MSVC Rust toolchain with the Visual Studio C++ Build Tools on Windows, or Xcode Command Line Tools on macOS. On Ubuntu, install the native build dependencies used by [the build workflow](.github/workflows/native.yml).
+Install the current [stable Rust toolchain](https://rustup.rs/). On Windows, use the MSVC Rust toolchain and Visual Studio C++ Build Tools. On macOS, install the Xcode Command Line Tools. On Ubuntu, follow the **Install Linux build dependencies** step in the [build workflow](.github/workflows/native.yml).
 
 ```sh
 git clone https://github.com/Linkek/SpaceWiz.git
@@ -114,10 +145,14 @@ cd SpaceWiz
 cargo run --locked --release --bin spacewiz
 ```
 
-You can pass a starting path after `--`. To build the terminal-only tool without desktop dependencies, run `cargo build --locked --release --no-default-features --bin spacewiz-scan`. Cargo puts release binaries in `target/release` by default.
+Append `-- /path/to/scan` to start the desktop app with a path. To build just the terminal scanner, run `cargo build --locked --release --no-default-features --bin spacewiz-scan`. Cargo places release binaries in `target/release` by default.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 ```
+
+## License
+
+The [SpaceWiz License 1.0](LICENSE) allows personal and business use, modification, and redistribution. Copies, forks, and repackaged downloads must be distributed free of charge with the original notices and the same terms. Independent, optional paid support is allowed. Third-party components retain their own licenses. Release archives include `LICENSE` and `THIRD-PARTY-NOTICES.txt`.

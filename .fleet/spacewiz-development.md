@@ -1,6 +1,6 @@
 # SpaceWiz development
 
-Use Fleet to coordinate continuing work on SpaceWiz. Version 0.3.1 covers installed-app artwork, list and toolbar layout, a larger Cleaner file review, and scrolling performance.
+Use Fleet to coordinate continuing work on SpaceWiz. Version 0.3.1 covers installed-app artwork, list and toolbar layout, a larger Cleaner file review, and scrolling performance. The launch also includes the revised README and a public GitHub Pages product site.
 
 ## Requirements and decisions
 
@@ -9,19 +9,28 @@ Use Fleet to coordinate continuing work on SpaceWiz. Version 0.3.1 covers instal
 - Preserve search, sort, checkbox selection and explicit uninstall review. Keep source and scope understandable across window sizes.
 - Verify with native builds, isolated fixtures and a read-only Windows display check. Never include a personal app inventory in release assets.
 - Check actual control bounds, input margins, the available review viewport and scrolling with a large fixture. The main chat owns the plan, acceptance and release. Continue from the existing checklist when the user steers the work.
+- Publish the source, verified downloads, README and Pages site from the public Linkek/SpaceWiz project, as requested. The site canonical URL is https://linkek.github.io/SpaceWiz/. Use product art and demonstration data in public assets.
 
 ## Tasks
 
 - [x] F01 Windows application artwork. The read-only probe resolved 72 of 80 registrations. The native window showed both classic app and Store artwork. Store logos request up to 128 pixels to preserve detail on padded marks. Ten Windows tests and strict Clippy passed.
 - [x] F02 Linux launcher and theme artwork. Six WSL fixtures and strict Linux backend Clippy passed. Both available icon sources in a read-only WSL inventory decoded successfully.
-- [ ] F03 macOS bundle artwork. Implementation returned by `/root/apps_unix` (existing GPT-6.2 Sol implementation worker). Both Apple targets passed strict cross-target Clippy.
-  - Accept after the pixel orientation and alpha fixture passes on native macOS.
+- [x] F03 macOS bundle artwork. The native Apple Silicon and Intel builds passed strict Clippy and tests, including the offscreen RGBA and vertical orientation check.
 - [x] F04 Responsive installed-app list. Native desktop inspection verified row spacing, column alignment, artwork and a filtered result. Rendered fixtures cover compact and medium layouts, full virtual row strides and selecting the correct app after scrolling.
 - [x] F05 Shared icon loading and independent review. Fleet verified background decoding, main-thread uploads, the 256-texture cap, refresh isolation and uninstall identity. Four tests cover cache behavior and normalization. The desktop recheck showed transparent Store artwork filling the icon slot.
-- [ ] F06 Verify and publish 0.3.1. The Windows suite passed all 86 tests and the read-only native display checks passed. Building release artifacts for all four targets.
+- [ ] F06 Verify and publish 0.3.1. Earlier desktop checks passed on Windows. The integrated Windows suite now passes all 96 tests after the NAS additions. Building final artifacts for all four targets.
   - Accept when native CI passes for all four release targets, the Windows interface has been inspected, and the published archives match their checksums.
 
 - [x] F07 Consistent input padding and toolbar alignment. The 790- and 1240-point layout, keyboard focus, clicks and cache tests passed. Windows showed evenly aligned dropdowns and padded search with or without a matching query. Shared controls also cover Find, Explorer and the location chooser.
 - [x] F08 Cleaner review workspace. The Windows preview displayed 18,453 eligible files across 125 locations. The file panel scrolled independently, switching sources reset it, and the footer stayed in view. Fixture checks found nine complete file rows at 1073×707 and six at 790×540 and verified both lists' strides.
 - [x] F09 Scrolling performance. Installed apps eliminated two complete inventory passes and their allocations per scroll frame. Cleaner caches selection counts and bytes, and Explorer looks up the selected row on arrow navigation. Six navigation tests pass and a 20,000-item scrolling benchmark compared Windows release builds, including the cost of drawing the larger Cleaner.
 - [x] F10 Windows mouse-wheel response. Native input reads the configured wheel-line count for plain vertical wheel gestures. Tests cover disabled and page modes, fractional detents and unaffected precision/modifier events. At a three-line preference a notch moved 120 logical points in the fixture, up from 40.
+- [x] F11 Redesign README. The brand artwork, platform downloads, disk map example, shortcut guide, build instructions and license summary are in place. Local links and the four public download paths were checked.
+- [x] F12 Public product site. Desktop and mobile both render the interactive disk map, app workflows, download choices, and license details. The illustrative map supports keyboard and touch, drill-down, file selection and Back.
+- [ ] F13 Search and social discovery. Local checks verified the canonical URL, sitemap, public social image, metadata, structured data, license and download links. Verify the same files at the public Pages URL after deployment.
+- [ ] F14 Publish the verified archives and site. Linkek/SpaceWiz is public and the Pages deployment environment is configured. The planner owns the release and signed-out checks.
+- [x] F15 Pages deployment and browser checks. Actionlint passed. The isolated browser suite passed all 22 desktop and mobile checks, including keyboard, touch and JavaScript-disabled downloads. Axe reported zero violations at both tested widths.
+- [x] F16 Licensing. SpaceWiz License 1.0 allows personal and business use, modification, forks and free sharing, and prohibits sales of the application and its forks. The README, site, Cargo manifest and four package definitions reference the terms.
+- [x] F17 Third-party notices. Two offline generations produced identical files for each of the four targets. The inventory includes Cargo package notices, bundled fonts, graphics bindings and Rust standard-library references. F06 checks the final packaged copies.
+- [ ] F18 Network drive discovery. `/root/win_apps` owns mapped Windows drives, Linux mountinfo and macOS mount classification. Use cached system metadata to avoid polling offline shares.
+- [x] F19 Network drive picker. Headless checks covered grouping at 790×540, the exact scan root, saved shortcuts, merging a mapped drive with a saved path, and forgetting the shortcut. A Windows scanner read one 8-byte file via a disposable loopback UNC share with zero errors.
