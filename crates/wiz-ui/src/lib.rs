@@ -71,3 +71,24 @@ pub fn configure(context: &egui::Context) {
         .insert(egui::TextStyle::Small, FontId::proportional(12.0));
     context.set_global_style(style);
 }
+
+/// Activity track for a filesystem walk whose final entry count is still unknown.
+pub fn activity_bar(ui: &mut egui::Ui) {
+    let (track, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 4.0), egui::Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, "Scanning files")
+    });
+    if ui.is_rect_visible(track) {
+        let phase = ui.input(|input| input.time).rem_euclid(2.4) / 2.4;
+        let width = track.width() * 0.22;
+        let offset = (1.0 - (phase * std::f64::consts::TAU).cos()) as f32 * 0.5;
+        let left = track.left() + offset * (track.width() - width);
+        let marker =
+            egui::Rect::from_min_size(egui::pos2(left, track.top()), vec2(width, track.height()));
+        ui.painter().rect_filled(track, 2, LINE);
+        ui.painter().rect_filled(marker, 2, ACCENT);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(66));
+    }
+}
