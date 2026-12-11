@@ -4,13 +4,18 @@
 mod reconcile;
 
 use super::{ScanHandle, ScanOptions, Shared};
-use notify::event::ModifyKind;
+use notify::event::{MetadataKind, ModifyKind};
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+type RootIdentity = (u64, u64, Option<std::time::SystemTime>);
+#[cfg(not(unix))]
+type RootIdentity = ();
 
 const DEBOUNCE: Duration = Duration::from_millis(180);
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -42,6 +47,8 @@ struct Control {
     overflow: AtomicBool,
     revision: AtomicU64,
     snapshot_pending: AtomicBool,
+    #[cfg(test)]
+    reconciliations: AtomicU64,
 }
 
 pub struct WatchHandle {
@@ -95,15 +102,16 @@ impl WatchHandle {
             if event_control.stopped.load(Ordering::Relaxed) {
                 return;
             }
-            let (watch_root, watcher) = match polling_reason(root) {
-                Some(reason) => (root.to_owned(), Err(reason)),
+            let (watch_root, identity, watcher) = match polling_reason(root) {
+                Some(reason) => (root.to_owned(), None, Err(reason)),
                 None => {
                     let watch_root = watch_path(root);
+                    let identity = root_identity(&watch_root);
                     let watcher = start_watcher(&watch_root, &event_sender, &event_control);
-                    (watch_root, watcher)
+                    (watch_root, identity, watcher)
                 }
             };
-            let _ = send_setup.send((root.to_owned(), watch_root, watcher));
+            let _ = send_setup.send((root.to_owned(), watch_root, identity, watcher));
         });
         let worker_control = Arc::clone(&control);
         let worker_sender = wake.clone();
@@ -111,10 +119,11 @@ impl WatchHandle {
         if std::thread::Builder::new()
             .name("spacewiz-live-scan".to_owned())
             .spawn(move || {
-                if let Ok((root, watch_root, watcher)) = setup.recv() {
+                if let Ok((root, watch_root, root_identity, watcher)) = setup.recv() {
                     let worker = Worker {
                         root,
                         watch_root,
+                        root_identity,
                         events: signals,
                         wake: worker_sender,
                         control: worker_control,
@@ -195,6 +204,18 @@ fn watch_path(root: &Path) -> PathBuf {
     root.to_owned()
 }
 
+#[cfg(unix)]
+fn root_identity(path: &Path) -> Option<RootIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino(), metadata.created().ok()))
+}
+
+#[cfg(not(unix))]
+fn root_identity(_: &Path) -> Option<RootIdentity> {
+    None
+}
+
 fn start_watcher(
     root: &Path,
     sender: &mpsc::SyncSender<Signal>,
@@ -205,11 +226,18 @@ fn start_watcher(
     let event_root = root.to_owned();
     let mut watcher = RecommendedWatcher::new(
         move |event: notify::Result<Event>| {
-            if let Ok(event) = &event
-                && !event.need_rescan()
-                && !event.paths.iter().any(|path| path.starts_with(&event_root))
-            {
-                return;
+            if let Ok(event) = &event {
+                let descendant = event.paths.iter().any(|path| path.starts_with(&event_root));
+                let relevant = if event.need_rescan() {
+                    descendant
+                        || event.paths.is_empty()
+                        || event.paths.iter().any(|path| event_root.starts_with(path))
+                } else {
+                    descendant && !is_access_event(event.kind)
+                };
+                if !relevant {
+                    return;
+                }
             }
             if matches!(
                 sender.try_send(Signal::Change(event)),
@@ -268,10 +296,19 @@ impl Changes {
             }
         };
         if event.need_rescan() {
-            self.full = true;
+            self.full |= event.paths.is_empty()
+                || event.paths.iter().any(|path| watch_root.starts_with(path));
+            for path in event.paths {
+                if let Ok(relative) = path.strip_prefix(watch_root)
+                    && let Some(parent) = relative.parent()
+                {
+                    self.parents.insert(root.join(parent));
+                    self.replacements.insert(root.join(relative));
+                }
+            }
             return;
         }
-        if matches!(event.kind, EventKind::Access(_)) {
+        if is_access_event(event.kind) {
             return;
         }
         let structure = matches!(
@@ -284,7 +321,7 @@ impl Changes {
             };
             if relative.as_os_str().is_empty() {
                 self.restart |= structure;
-                self.full |= structure || !root_directory;
+                self.full |= !root_directory;
             } else if let Some(parent) = relative.parent() {
                 self.parents.insert(root.join(parent));
                 if structure {
@@ -298,9 +335,17 @@ impl Changes {
     }
 }
 
+fn is_access_event(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
+    )
+}
+
 struct Worker<F> {
     root: PathBuf,
     watch_root: PathBuf,
+    root_identity: Option<RootIdentity>,
     events: mpsc::Receiver<Signal>,
     wake: mpsc::SyncSender<Signal>,
     control: Arc<Control>,
@@ -372,8 +417,15 @@ impl<F: Fn(WatchStatus)> Worker<F> {
             if let Some(error) = changes.issue {
                 watcher = Err(error);
             } else if changes.restart && watcher.is_ok() {
-                drop(watcher);
-                watcher = start_watcher(&self.watch_root, &self.wake, &self.control);
+                let current = root_identity(&self.watch_root);
+                let previous = std::mem::replace(&mut self.root_identity, current);
+                // FSEvents can deliver a recent creation record for a watch
+                // that already covers that exact directory.
+                if !cfg!(unix) || current != previous {
+                    drop(watcher);
+                    watcher = start_watcher(&self.watch_root, &self.wake, &self.control);
+                    changes.full = true;
+                }
             }
             if self.stopped() {
                 break;
@@ -385,6 +437,8 @@ impl<F: Fn(WatchStatus)> Worker<F> {
                 self.finish(result, ready(&watcher));
                 next_poll = Instant::now() + self.interval.max(started.elapsed().saturating_mul(2));
             } else if !changes.parents.is_empty() {
+                #[cfg(test)]
+                self.control.reconciliations.fetch_add(1, Ordering::Relaxed);
                 match reconcile::update(
                     &self.scan,
                     &self.root,
@@ -396,7 +450,9 @@ impl<F: Fn(WatchStatus)> Worker<F> {
                     Ok(false) => (),
                     Err(error) => {
                         watcher = Err(error.to_string());
-                        (self.publish)(ready(&watcher));
+                        // Earlier directories in the batch may already
+                        // have reconciled before the failing directory.
+                        self.finish(Ok(true), ready(&watcher));
                         next_poll = Instant::now();
                     }
                 }
@@ -431,6 +487,7 @@ mod tests {
     use super::*;
     use crate::scanner::tests::Fixture;
     use crate::scanner::{NodeKind, ScanTree};
+    use notify::event::{DataChange, Flag};
     use std::fs;
 
     fn wait_for(mut condition: impl FnMut() -> bool) {
@@ -443,6 +500,58 @@ mod tests {
 
     fn find(tree: &ScanTree, path: &Path) -> Option<usize> {
         (0..tree.nodes.len()).find(|&id| tree.contains(id) && tree.path(id) == path)
+    }
+
+    #[test]
+    fn notice_scope_distinguishes_file_changes_and_backend_recovery() {
+        let scan = Path::new("selected");
+        let watches = Path::new("physical");
+        let watch_root = watches.join("selected");
+        let folder = watch_root.join("folder");
+        let mut changes = Changes::default();
+        changes.record(
+            scan,
+            &watch_root,
+            true,
+            Ok(
+                Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                    .add_path(folder.join("file")),
+            ),
+        );
+        assert_eq!(changes.parents, BTreeSet::from([scan.join("folder")]));
+        assert!(!changes.full);
+
+        changes.record(
+            scan,
+            &watch_root,
+            true,
+            Ok(Event::new(EventKind::Other)
+                .set_flag(Flag::Rescan)
+                .add_path(watches.join("unrelated"))),
+        );
+        assert!(!changes.full);
+        assert!(changes.replacements.is_empty());
+
+        changes.record(
+            scan,
+            &watch_root,
+            true,
+            Ok(Event::new(EventKind::Other)
+                .set_flag(Flag::Rescan)
+                .add_path(folder)),
+        );
+        assert_eq!(changes.replacements, BTreeSet::from([scan.join("folder")]));
+        assert!(!changes.full);
+
+        changes.record(
+            scan,
+            &watch_root,
+            true,
+            Ok(Event::new(EventKind::Other)
+                .set_flag(Flag::Rescan)
+                .add_path(watches.to_owned())),
+        );
+        assert!(changes.full);
     }
 
     #[test]
@@ -481,11 +590,23 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(350));
         let revision = watch.revision();
+        let reconciliations = watch.control.reconciliations.load(Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(450));
         assert_eq!(watch.revision(), revision);
+        assert_eq!(
+            watch.control.reconciliations.load(Ordering::Relaxed),
+            reconciliations
+        );
         while let Some(status) = watch.status().unwrap() {
-            assert!(matches!(status, WatchStatus::Watching), "{status:?}");
+            // FSEvents may independently report a dropped or coalesced
+            // native stream. Ordinary paths must still reconcile directly.
+            assert!(
+                matches!(status, WatchStatus::Watching)
+                    || cfg!(target_os = "macos") && matches!(status, WatchStatus::Refreshing),
+                "{status:?}"
+            );
         }
+        assert!(reconciliations > 0);
     }
 
     #[test]
@@ -534,8 +655,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(watch.revision(), revision);
 
-        fs::remove_dir_all(&folder).unwrap();
-        fs::remove_dir(&fixture.0).unwrap();
+        let retired = Fixture::new();
+        fs::rename(&fixture.0, retired.0.join("offline")).unwrap();
         watch.refresh();
         wait_for(|| {
             while let Some(status) = watch.status().unwrap() {

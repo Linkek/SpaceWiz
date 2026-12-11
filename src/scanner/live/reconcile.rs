@@ -3,7 +3,7 @@ use super::super::{
     WIDE_DIRECTORY, classify, platform,
 };
 use super::{OPTIONS, ScanSnapshot};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -29,7 +29,12 @@ pub(super) fn update(
     };
     let mut changed = false;
     let mut queue: VecDeque<_> = parents.into_iter().map(|path| (path, false)).collect();
-    queue.extend(replacements.into_iter().map(|path| (path, true)));
+    let mut replaced_children = HashMap::<_, HashSet<_>>::new();
+    for path in &replacements {
+        if let (Some(parent), Some(child)) = (path.parent(), path.file_name()) {
+            replaced_children.entry(parent).or_default().insert(child);
+        }
+    }
     let mut visited = HashMap::new();
     while let Some((requested, recursive)) = queue.pop_front() {
         if stopped() {
@@ -60,16 +65,23 @@ pub(super) fn update(
         let mut tree = scan.tree.write().unwrap_or_else(|e| e.into_inner());
         let (listed, added) = apply_listing(scan, &mut tree, id, entries);
         changed |= listed;
-        let children = if recursive {
-            &tree.nodes[id].children
-        } else {
-            &added
-        };
-        for &child in children {
-            if tree.nodes[child].is_dir() {
-                queue.push_back((path.join(&tree.nodes[child].name), recursive));
+        let forced = replaced_children.get(path.as_path());
+        if recursive || forced.is_some() {
+            for &child in &tree.nodes[id].children {
+                let node = &tree.nodes[child];
+                if node.is_dir()
+                    && (recursive
+                        || forced.is_some_and(|scopes| scopes.contains(node.name.as_os_str())))
+                {
+                    queue.push_back((path.join(&node.name), true));
+                }
             }
         }
+        queue.extend(
+            added
+                .into_iter()
+                .map(|child| (path.join(&tree.nodes[child].name), false)),
+        );
     }
     Ok(changed)
 }

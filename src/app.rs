@@ -348,6 +348,16 @@ impl Navigation {
     }
 }
 
+fn surviving_folder(tree: &ScanTree, mut id: usize) -> usize {
+    while let Some(node) = tree.nodes.get(id) {
+        if id == 0 || node.is_dir() {
+            return id;
+        }
+        id = node.parent.unwrap_or(0);
+    }
+    0
+}
+
 #[derive(Default)]
 struct NetworkLocationDraft {
     path: String,
@@ -864,24 +874,25 @@ impl SpaceWizApp {
     fn apply_scan_snapshot(&mut self, replacement: ScanSnapshot) {
         // The worker has left this handle in place while preparing a separate
         // arena. Capture any surviving ancestor before discarding its IDs.
-        let current = self
+        let old = self
             .scan
             .as_ref()
-            .and_then(|scan| {
-                let tree = scan.tree.try_read().ok()?;
-                let mut id = self.current;
-                loop {
-                    if (id == 0 || tree.nodes[id].is_dir())
-                        && let Some(id) = replacement.updated_id(id)
-                    {
-                        return Some(id);
-                    }
-                    id = tree.nodes[id].parent?;
-                }
-            })
+            .and_then(|scan| scan.tree.try_read().ok());
+        let current = old
+            .as_ref()
+            .and_then(|tree| replacement.updated_id(surviving_folder(tree, self.current)))
             .unwrap_or(0);
-        self.navigation
-            .remap(current, |id| replacement.updated_id(id));
+        self.navigation.remap(current, |id| {
+            if old
+                .as_ref()
+                .is_none_or(|tree| id == 0 || tree.nodes[id].is_dir())
+            {
+                replacement.updated_id(id)
+            } else {
+                None
+            }
+        });
+        drop(old);
         self.current = current;
         self.selected = self.selected.and_then(|id| replacement.updated_id(id));
         self.map_context_entry = None;
@@ -910,10 +921,7 @@ impl SpaceWizApp {
                 ctx.request_repaint_after(Duration::from_millis(16));
                 return;
             };
-            let mut current = self.current;
-            while current != 0 && (!tree.contains(current) || !tree.nodes[current].is_dir()) {
-                current = tree.nodes[current].parent.unwrap_or(0);
-            }
+            let current = surviving_folder(&tree, self.current);
             self.navigation.retain_folders(&tree, current);
             if self.selected.is_some_and(|id| !tree.contains(id)) {
                 self.selected = None;
