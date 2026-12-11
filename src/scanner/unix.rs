@@ -196,6 +196,18 @@ fn details(kind: FileType, size: u64, foreign: bool) -> (NodeKind, u64) {
     }
 }
 
+#[cfg(feature = "desktop")]
+pub(super) fn live_directory_kind(
+    directory: &File,
+    name: &OsStr,
+    boundary: Option<&Boundary>,
+) -> NodeKind {
+    let Ok(name) = std::ffi::CString::new(name.as_bytes()) else {
+        return NodeKind::Unreadable;
+    };
+    file_details(directory, &name, boundary).map_or(NodeKind::Unreadable, |(kind, _)| kind)
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;

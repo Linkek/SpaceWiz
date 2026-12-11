@@ -1,6 +1,6 @@
 [package]
 name = "spacewiz"
-version = "0.3.4"
+version = "0.4.0"
 edition = "2024"
 default-run = "spacewiz"
 description = "A native disk-space explorer with a live interactive treemap"
@@ -11,6 +11,8 @@ homepage = "https://linkek.github.io/SpaceWiz/"
 [features]
 default = ["desktop"]
 desktop = [
+    "dep:notify",
+    "dep:wiz-ui",
     "dep:eframe", "dep:rfd", "dep:libc", "dep:windows", "dep:winresource",
     "dep:serde_json", "dep:image", "dep:resvg", "dep:roxmltree",
     "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-core-graphics",
@@ -34,6 +36,8 @@ path = "src/main.rs"
 required-features = ["desktop"]
 
 [dependencies]
+notify = { version = "9.0.0", optional = true }
+wiz-ui = { path = "crates/wiz-ui", optional = true }
 eframe = { version = "0.34.3", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 rfd = { version = "0.17.2", optional = true }
 

@@ -14,35 +14,16 @@ use crate::apps_ui::InstalledAppsUi;
 use crate::cleaner_ui::CleanerUi;
 use crate::icons::{self, Icon};
 use crate::network_locations::{NetworkLocations, same_location, validate_location};
-use crate::scanner::{ChildSizes, NodeKind, ScanHandle, ScanOptions, ScanTree};
+use crate::scan_resume::ScanResume;
+#[cfg(test)]
+use crate::scanner::ScanOptions;
+use crate::scanner::live::{ScanSnapshot, WatchHandle, WatchStatus};
+use crate::scanner::{ChildSizes, NodeKind, ScanHandle, ScanTree};
 use crate::treemap::{self, REMAINDER_ID};
 use crate::volumes::{self, Capacity, Volume};
 
-const BG: Color32 = Color32::from_rgb(17, 21, 28);
-const PANEL: Color32 = Color32::from_rgb(23, 28, 37);
-const SURFACE: Color32 = Color32::from_rgb(30, 36, 47);
-const LINE: Color32 = Color32::from_rgb(45, 54, 67);
-const TEXT: Color32 = Color32::from_rgb(235, 239, 244);
-const MUTED: Color32 = Color32::from_rgb(142, 154, 171);
-const ACCENT: Color32 = Color32::from_rgb(111, 226, 189);
-
-pub(crate) const CONTROL_HEIGHT: f32 = 32.0;
-
-pub(crate) fn control_text_edit<'a>(ui: &egui::Ui, text: &'a mut String) -> egui::TextEdit<'a> {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
-    // TextEdit sizes its frame from the font and margins.
-    let vertical_margin = (CONTROL_HEIGHT - row_height).round().max(0.0) as i8;
-    egui::TextEdit::singleline(text)
-        .font(font)
-        .margin(egui::Margin {
-            left: 10,
-            right: 10,
-            top: vertical_margin / 2,
-            bottom: vertical_margin - vertical_margin / 2,
-        })
-        .vertical_align(egui::Align::Center)
-}
+use wiz_ui::{ACCENT, BG, LINE, MUTED, PANEL, SURFACE, TEXT};
+pub(crate) use wiz_ui::{CONTROL_HEIGHT, text_edit as control_text_edit};
 
 #[derive(Clone)]
 struct Entry {
@@ -238,8 +219,21 @@ fn read_view(
     id: usize,
     marker: ViewProgress,
     stop: &AtomicBool,
+    blocking: bool,
 ) -> Option<View> {
-    let mut view = View::header(&*tree.read().ok()?, id);
+    let read = || {
+        if blocking {
+            tree.read().ok()
+        } else {
+            tree.try_read().ok()
+        }
+    };
+    let initial = read()?;
+    if !initial.contains(id) {
+        return None;
+    }
+    let mut view = View::header(&initial, id);
+    drop(initial);
     let single = id == 0 && marker.kind != NodeKind::Directory && marker.finished;
     let length = if single { 1 } else { marker.children };
     let mut entries = Vec::with_capacity(length);
@@ -248,12 +242,15 @@ fn read_view(
         if stop.load(Ordering::Relaxed) {
             return None;
         }
-        let batch = tree.read().ok()?;
+        let batch = read()?;
+        if marker.finished && ViewProgress::new(&batch, id, true) != marker {
+            return None;
+        }
         for index in start..(start + SNAPSHOT_BATCH).min(length) {
             let child = if single {
                 id
             } else {
-                batch.nodes[id].children[index]
+                *batch.nodes[id].children.get(index)?
             };
             let node = &batch.nodes[child];
             entries.push(Entry {
@@ -322,6 +319,33 @@ impl Navigation {
         self.cursor += 1;
         Some(self.locations[self.cursor])
     }
+
+    fn retain_folders(&mut self, tree: &ScanTree, current: usize) {
+        self.remap(current, |id| {
+            (id == 0 || (tree.contains(id) && tree.nodes[id].is_dir())).then_some(id)
+        });
+    }
+
+    fn remap(&mut self, current: usize, mut change: impl FnMut(usize) -> Option<usize>) {
+        let mut cursor = 0;
+        let mut index = 0;
+        self.locations.retain_mut(|id| {
+            let keep = change(*id).map(|mapped| *id = mapped).is_some();
+            if keep && index < self.cursor {
+                cursor += 1;
+            }
+            index += 1;
+            keep
+        });
+        if self.locations.get(cursor) != Some(&current) {
+            if cursor > 0 && self.locations.get(cursor - 1) == Some(&current) {
+                cursor -= 1;
+            } else {
+                self.locations.insert(cursor, current);
+            }
+        }
+        self.cursor = cursor;
+    }
 }
 
 #[derive(Default)]
@@ -368,6 +392,11 @@ fn stream_volumes(
 
 pub struct SpaceWizApp {
     scan: Option<ScanHandle>,
+    watch: Option<WatchHandle>,
+    watch_status: Option<WatchStatus>,
+    watch_revision: u64,
+    scan_resume: ScanResume,
+    resume_close_deadline: Option<Instant>,
     path_input: String,
     current: usize,
     selected: Option<usize>,
@@ -390,6 +419,7 @@ pub struct SpaceWizApp {
     volumes: Vec<Volume>,
     volume_discovery: Option<Receiver<VolumeUpdate>>,
     network_locations: NetworkLocations,
+    network_locations_loading: Option<Receiver<NetworkLocations>>,
     network_drives: Vec<NetworkDriveCard>,
     network_draft: Option<NetworkLocationDraft>,
     network_notice: Option<String>,
@@ -405,39 +435,51 @@ pub struct SpaceWizApp {
 }
 
 impl SpaceWizApp {
+    pub fn new_desktop(ctx: &egui::Context, explicit_scan: Option<PathBuf>) -> Self {
+        let mut app = Self::build(ctx);
+        let repaint = ctx.clone();
+        app.scan_resume = ScanResume::start(explicit_scan.is_none(), move || {
+            repaint.request_repaint();
+        });
+        let (sender, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        let worker = std::thread::Builder::new()
+            .name("spacewiz-network-settings".into())
+            .spawn(move || {
+                let _ = sender.send(NetworkLocations::load());
+                repaint.request_repaint();
+            });
+        if worker.is_ok() {
+            app.network_locations_loading = Some(receiver);
+        } else {
+            app.network_notice = Some("Could not start loading saved network locations.".into());
+        }
+        if let Some(path) = explicit_scan {
+            app.begin_scan(path);
+        }
+        app
+    }
+
+    #[cfg(test)]
     pub fn new(ctx: &egui::Context, initial_scan: Option<(PathBuf, ScanHandle)>) -> Self {
-        ctx.set_visuals(egui::Visuals::dark());
-        let mut style = (*ctx.global_style()).clone();
-        style.visuals.panel_fill = BG;
-        style.visuals.window_fill = PANEL;
-        style.visuals.extreme_bg_color = BG;
-        style.visuals.faint_bg_color = SURFACE;
-        style.visuals.override_text_color = Some(TEXT);
-        style.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.25);
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-        style.visuals.widgets.inactive.bg_fill = SURFACE;
-        style.visuals.widgets.inactive.weak_bg_fill = SURFACE;
-        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(43, 55, 66);
-        style.visuals.widgets.active.bg_fill = Color32::from_rgb(49, 72, 72);
-        style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(7);
-        style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(7);
-        style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(7);
-        style.spacing.item_spacing = Vec2::new(9.0, 9.0);
-        style.spacing.button_padding = Vec2::new(12.0, 7.0);
-        style.spacing.interact_size.y = CONTROL_HEIGHT;
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, FontId::proportional(14.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, FontId::proportional(14.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Small, FontId::proportional(12.0));
-        ctx.set_global_style(style);
+        let mut app = Self::build(ctx);
+        app.network_locations = NetworkLocations::load();
+        app.refresh_network_drives();
+        if let Some((path, scan)) = initial_scan {
+            app.set_scan(path, scan);
+        }
+        app
+    }
+
+    fn build(ctx: &egui::Context) -> Self {
+        wiz_ui::configure(ctx);
         let mut app = Self {
             scan: None,
+            watch: None,
+            watch_status: None,
+            watch_revision: 0,
+            scan_resume: ScanResume::default(),
+            resume_close_deadline: None,
             path_input: String::new(),
             current: 0,
             selected: None,
@@ -459,7 +501,8 @@ impl SpaceWizApp {
             map_context_entry: None,
             volumes: Vec::new(),
             volume_discovery: None,
-            network_locations: NetworkLocations::load(),
+            network_locations: NetworkLocations::default(),
+            network_locations_loading: None,
             network_drives: Vec::new(),
             network_draft: None,
             network_notice: None,
@@ -473,23 +516,88 @@ impl SpaceWizApp {
             reveal_result: None,
             finder: crate::finder::Finder::default(),
         };
-        app.refresh_network_drives();
         app.discover_volumes(ctx);
-        if let Some((path, scan)) = initial_scan {
-            app.set_scan(path, scan);
-        }
         app
     }
 
     fn start_scan(&mut self, path: PathBuf) {
-        let scan = ScanHandle::start(
+        self.scan_resume.remember(path.clone());
+        self.begin_scan(path);
+    }
+
+    fn poll_startup_settings(&mut self) {
+        if let Some(receiver) = &self.network_locations_loading {
+            match receiver.try_recv() {
+                Ok(locations) => {
+                    self.network_locations_loading = None;
+                    self.network_locations = locations;
+                    self.refresh_network_drives();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.network_locations_loading = None;
+                    self.network_notice = Some("Could not load saved network locations.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.scan_resume.poll()
+            && let Some(message) = self.scan_resume.notice()
+        {
+            self.message = Some(message.into());
+        }
+        if self.network_draft.is_none()
+            && !self.show_scan_dialog
+            && self.picker.is_none()
+            && let Some(path) = self.scan_resume.take_startup_path()
+        {
+            let current_workspace = self.workspace;
+            self.begin_scan(path);
+            self.workspace = current_workspace;
+        }
+    }
+
+    fn finish_pending_settings_on_close(&mut self, ctx: &egui::Context) {
+        if self.resume_close_deadline.is_none()
+            && (!self.scan_resume.pending()
+                || !ctx.input(|input| input.viewport().close_requested()))
+        {
+            return;
+        }
+        let deadline = self
+            .resume_close_deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(750));
+        if self.scan_resume.pending() && Instant::now() < *deadline {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn begin_scan(&mut self, path: PathBuf) {
+        let ctx = self.ctx.clone();
+        let known_network = self.network_drives.iter().any(|card| {
+            path.starts_with(&card.volume.path)
+                || card
+                    .volume
+                    .network_path
+                    .as_ref()
+                    .is_some_and(|root| path.starts_with(root))
+        });
+        let (scan, watch) = WatchHandle::start(
             path.clone(),
-            ScanOptions {
-                stay_on_filesystem: true,
-                ..ScanOptions::default()
+            move |root| {
+                if known_network {
+                    Some("This location uses a network filesystem.".to_owned())
+                } else {
+                    volumes::polling_reason(root).map(str::to_owned)
+                }
             },
+            move || ctx.request_repaint(),
         );
         self.set_scan(path, scan);
+        self.watch = Some(watch);
+        self.watch_status = Some(WatchStatus::Starting);
     }
 
     fn discover_volumes(&mut self, ctx: &egui::Context) {
@@ -520,11 +628,10 @@ impl SpaceWizApp {
                 ui.label("Finding volumes…");
             });
         } else if self.volumes.iter().any(|volume| !volume.is_network) {
-            volume_group(ui, "local_drives", 132.0, |ui, width| {
-                for volume in self.volumes.iter().filter(|volume| !volume.is_network) {
-                    if volume_card(ui, volume, width).clicked() {
-                        selected = Some(volume.path.clone());
-                    }
+            let local_volumes = self.volumes.iter().filter(|volume| !volume.is_network);
+            volume_group(ui, "local_drives", local_volumes, |ui, volume, width| {
+                if volume_card(ui, volume, width).clicked() {
+                    selected = Some(volume.path.clone());
                 }
             });
         } else {
@@ -534,7 +641,13 @@ impl SpaceWizApp {
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Network drives").strong());
-            if ui.button("Add network location").clicked() {
+            if ui
+                .add_enabled(
+                    self.network_locations_loading.is_none(),
+                    egui::Button::new("Add network location"),
+                )
+                .clicked()
+            {
                 self.network_draft = Some(NetworkLocationDraft {
                     focus_path: true,
                     ..Default::default()
@@ -544,8 +657,11 @@ impl SpaceWizApp {
         if self.network_drives.is_empty() {
             ui.weak("Mapped and saved network locations appear here.");
         } else {
-            volume_group(ui, "network_drives", 170.0, |ui, width| {
-                for card in &self.network_drives {
+            volume_group(
+                ui,
+                "network_drives",
+                &self.network_drives,
+                |ui, card, width| {
                     let response = volume_card(ui, &card.volume, width);
                     if response.clicked() {
                         selected = Some(card.volume.path.clone());
@@ -553,8 +669,8 @@ impl SpaceWizApp {
                     if let Some(path) = &card.saved_shortcut {
                         remove_shortcut_menu(&response, path, &mut removed);
                     }
-                }
-            });
+                },
+            );
             if !self.network_locations.locations().is_empty() {
                 ui.weak("Right-click a saved location to remove its shortcut.");
             }
@@ -654,6 +770,9 @@ impl SpaceWizApp {
     }
 
     fn retire_scan(&mut self) {
+        self.watch = None;
+        self.watch_status = None;
+        self.watch_revision = 0;
         if let Some(scan) = self.scan.take() {
             scan.cancel();
             // The final handle owns every node and native filename. Release it
@@ -675,8 +794,14 @@ impl SpaceWizApp {
     fn refresh_view(&mut self) {
         let Some(scan) = &self.scan else { return };
         let finished = scan.is_finished();
-        let Ok(tree) = scan.tree.read() else { return };
+        let Ok(tree) = scan.tree.try_read() else {
+            self.ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        };
         let id = self.current;
+        if !tree.contains(id) {
+            return;
+        }
         let marker = ViewProgress::new(&tree, id, finished);
         if marker.children > WIDE_VIEW && self.view.crumbs.is_empty() {
             self.view = View::header(&tree, id);
@@ -687,9 +812,10 @@ impl SpaceWizApp {
         if marker.children > WIDE_VIEW {
             let tree = Arc::clone(&scan.tree);
             self.view_job = Some(Pending::spawn(&self.ctx, move |stop| {
-                read_view(&tree, id, marker, stop)
+                read_view(&tree, id, marker, stop, true)
             }));
-        } else if let Some(view) = read_view(&scan.tree, id, marker, &AtomicBool::new(false)) {
+        } else if let Some(view) = read_view(&scan.tree, id, marker, &AtomicBool::new(false), false)
+        {
             if id == 0
                 && marker.kind != NodeKind::Directory
                 && finished
@@ -700,6 +826,72 @@ impl SpaceWizApp {
             }
             self.view = view;
             self.apply_filter();
+        } else {
+            self.last_progress = None;
+            self.ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn update_watch(&mut self) {
+        if let Some(replacement) = self.watch.as_ref().and_then(WatchHandle::replacement) {
+            self.apply_scan_snapshot(replacement);
+            if let Some(watch) = &self.watch {
+                watch.replacement_applied();
+            }
+        }
+        let Some(watch) = &self.watch else { return };
+        loop {
+            match watch.status() {
+                Ok(Some(status)) => self.watch_status = Some(status),
+                Ok(None) => break,
+                Err(_) => {
+                    if self
+                        .scan
+                        .as_ref()
+                        .is_some_and(|scan| !scan.progress().cancelled)
+                    {
+                        self.watch_status = Some(WatchStatus::Issue(
+                            "The background watcher stopped.".to_owned(),
+                        ));
+                    }
+                    self.watch = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn apply_scan_snapshot(&mut self, replacement: ScanSnapshot) {
+        // The worker has left this handle in place while preparing a separate
+        // arena. Capture any surviving ancestor before discarding its IDs.
+        let current = self
+            .scan
+            .as_ref()
+            .and_then(|scan| {
+                let tree = scan.tree.try_read().ok()?;
+                let mut id = self.current;
+                loop {
+                    if (id == 0 || tree.nodes[id].is_dir())
+                        && let Some(id) = replacement.updated_id(id)
+                    {
+                        return Some(id);
+                    }
+                    id = tree.nodes[id].parent?;
+                }
+            })
+            .unwrap_or(0);
+        self.navigation
+            .remap(current, |id| replacement.updated_id(id));
+        self.current = current;
+        self.selected = self.selected.and_then(|id| replacement.updated_id(id));
+        self.map_context_entry = None;
+        self.reset_view();
+        self.finder.scan_changed();
+        if let Some(old) = self.scan.replace(replacement.scan) {
+            std::thread::spawn(move || drop(old));
+        }
+        if self.workspace == Workspace::Explorer {
+            self.refresh_view();
         }
     }
 
@@ -708,6 +900,34 @@ impl SpaceWizApp {
         let finished = scan.is_finished();
         if !finished {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let revision = self
+            .watch
+            .as_ref()
+            .map_or(self.watch_revision, WatchHandle::revision);
+        if revision != self.watch_revision {
+            let Ok(tree) = scan.tree.try_read() else {
+                ctx.request_repaint_after(Duration::from_millis(16));
+                return;
+            };
+            let mut current = self.current;
+            while current != 0 && (!tree.contains(current) || !tree.nodes[current].is_dir()) {
+                current = tree.nodes[current].parent.unwrap_or(0);
+            }
+            self.navigation.retain_folders(&tree, current);
+            if self.selected.is_some_and(|id| !tree.contains(id)) {
+                self.selected = None;
+                self.selected_row_hint = None;
+            }
+            self.watch_revision = revision;
+            self.finder.scan_changed();
+            self.map_cache = None;
+            self.map_context_entry = None;
+            if current != self.current {
+                self.current = current;
+                self.view_job = None;
+                self.last_progress = None;
+            }
         }
         if self.workspace != Workspace::Explorer {
             return;
@@ -746,6 +966,10 @@ impl SpaceWizApp {
             ctx.request_repaint_after(Duration::from_millis(16));
             return;
         };
+        if !tree.contains(self.current) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
         let marker = ViewProgress::new(&tree, self.current, finished);
         drop(tree);
         if Some(marker) != self.last_progress
@@ -781,8 +1005,14 @@ impl SpaceWizApp {
     }
 
     fn enter(&mut self, id: usize) {
-        self.navigation.visit(id);
-        self.navigate_to(id);
+        if self.scan.as_ref().is_none_or(|scan| {
+            scan.tree
+                .try_read()
+                .is_ok_and(|tree| tree.contains(id) && (id == 0 || tree.nodes[id].is_dir()))
+        }) {
+            self.navigation.visit(id);
+            self.navigate_to(id);
+        }
     }
 
     fn navigate_to(&mut self, id: usize) {
@@ -808,7 +1038,10 @@ impl SpaceWizApp {
 
     fn jump_to_result(&mut self, id: usize) {
         let target = self.scan.as_ref().and_then(|scan| {
-            let tree = scan.tree.read().ok()?;
+            let tree = scan.tree.try_read().ok()?;
+            if !tree.contains(id) {
+                return None;
+            }
             let node = tree.nodes.get(id)?;
             Some((
                 node.kind,
@@ -839,7 +1072,10 @@ impl SpaceWizApp {
 
     fn selected_entry(&self) -> Option<(Entry, PathBuf)> {
         let id = self.selected?;
-        let tree = self.scan.as_ref()?.tree.read().ok()?;
+        let tree = self.scan.as_ref()?.tree.try_read().ok()?;
+        if !tree.contains(id) {
+            return None;
+        }
         let node = tree.nodes.get(id)?;
         Some((
             Entry {
@@ -913,7 +1149,7 @@ impl SpaceWizApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(510.0)
+            .default_width(640.0)
             .max_height((ctx.content_rect().height() - 70.0).max(240.0))
             .vscroll(true)
             .show(ctx, |ui| {
@@ -976,6 +1212,20 @@ impl SpaceWizApp {
                     self.scan_entered_path();
                 }
                 if let Some(message) = &self.scan_path_error {
+                    ui.colored_label(Color32::from_rgb(244, 186, 114), message);
+                }
+                let mut remember = self.scan_resume.enabled();
+                if ui
+                    .add_enabled(
+                        self.scan_resume.available(),
+                        egui::Checkbox::new(&mut remember, "Remember last scan on startup"),
+                    )
+                    .on_hover_text("Turn this off to forget the saved location.")
+                    .changed()
+                {
+                    self.scan_resume.set_enabled(remember);
+                }
+                if let Some(message) = self.scan_resume.notice() {
                     ui.colored_label(Color32::from_rgb(244, 186, 114), message);
                 }
                 if !self.recent.is_empty() {
@@ -1090,12 +1340,21 @@ impl SpaceWizApp {
     }
 
     fn rescan(&mut self) {
+        if let Some(watch) = &self.watch
+            && self
+                .scan
+                .as_ref()
+                .is_some_and(|scan| !scan.progress().cancelled)
+        {
+            watch.refresh();
+            return;
+        }
         let path = self
             .scan
             .as_ref()
-            .and_then(|scan| scan.tree.read().ok().map(|tree| tree.root.clone()));
+            .and_then(|scan| scan.tree.try_read().ok().map(|tree| tree.root.clone()));
         if let Some(path) = path {
-            self.start_scan(path);
+            self.begin_scan(path);
         }
     }
 
@@ -1205,13 +1464,34 @@ impl SpaceWizApp {
             ui.horizontal_wrapped(|ui| {
                 if let Some(scan) = &self.scan {
                     let progress = scan.progress();
-                    if !progress.finished { ui.spinner(); }
-                    else { icons::ui(ui, if progress.cancelled { Icon::Stop } else { Icon::Check }, 14.0, if progress.cancelled { MUTED } else { ACCENT }); }
-                    ui.label(RichText::new(if progress.cancelled { "Stopped · partial results" } else if progress.finished { "Scan complete" } else { "Scanning" }).size(12.0));
+                    if progress.finished { icons::ui(ui, if progress.cancelled { Icon::Stop } else { Icon::Check }, 14.0, if progress.cancelled { MUTED } else { ACCENT }); }
+                    let (status, detail) = if progress.cancelled {
+                        ("Stopped · partial results", None)
+                    } else if !progress.finished {
+                        ("Scanning", None)
+                    } else {
+                        match &self.watch_status {
+                            Some(WatchStatus::Watching) => ("Watching for changes", None),
+                            Some(WatchStatus::Polling(reason)) => ("Periodic refresh", Some(reason.as_str())),
+                            Some(WatchStatus::Refreshing) => ("Refreshing", None),
+                            Some(WatchStatus::Issue(error)) => ("Refresh issue", Some(error.as_str())),
+                            _ => ("Scan complete", None),
+                        }
+                    };
+                    let status = ui.label(RichText::new(status).size(12.0));
+                    if let Some(detail) = detail { status.on_hover_text(detail); }
                     ui.label(RichText::new(format!("{} · {} · {:.1}s", file_count(progress.files), format_bytes(progress.bytes), progress.elapsed.as_secs_f64())).size(12.0).color(MUTED));
                     if progress.errors > 0 && ui.small_button(format!("{} issues", progress.errors)).clicked() { self.show_errors = true; }
                     if progress.mounts > 0 { ui.label(RichText::new(format!("{} volumes skipped", progress.mounts)).size(11.0).color(MUTED)).on_hover_text("Each scan stays on its starting filesystem. Choose a mounted volume for a separate scan."); }
                     if !progress.finished && ui.small_button("Stop scan").clicked() { scan.cancel(); }
+                    if !progress.finished
+                        && let Some(path) = scan.active_directory()
+                    {
+                        let label = path.display().to_string();
+                        let width = ui.available_width().clamp(120.0, 480.0);
+                        ui.add_sized([width, 16.0], egui::Label::new(RichText::new(&label).size(12.0).color(MUTED)).truncate())
+                            .on_hover_text(label);
+                    }
                 } else { ui.label(RichText::new("Ready").size(12.0).color(MUTED)); }
                 if let Some(message) = self.message.clone() {
                     ui.separator();
@@ -1219,6 +1499,11 @@ impl SpaceWizApp {
                     if ui.small_button("Dismiss").clicked() { self.message = None; }
                 }
             });
+            if self.scan.as_ref().is_some_and(|scan| !scan.is_finished())
+                || matches!(self.watch_status, Some(WatchStatus::Refreshing))
+            {
+                wiz_ui::activity_bar(ui);
+            }
         });
     }
 
@@ -1471,7 +1756,7 @@ impl SpaceWizApp {
         );
         let mut previews = HashMap::new();
         if let Some(scan) = &self.scan
-            && let Ok(tree) = scan.tree.read()
+            && let Ok(tree) = scan.tree.try_read()
         {
             let mut remaining = 900;
             for tile in &tiles {
@@ -1655,7 +1940,8 @@ impl SpaceWizApp {
                 }
                 if ui.button("Show in file manager").clicked() {
                     if let Some(scan) = &self.scan
-                        && let Ok(tree) = scan.tree.read()
+                        && let Ok(tree) = scan.tree.try_read()
+                        && tree.contains(entry.id)
                     {
                         reveal_target = Some((tree.path(entry.id), entry.kind));
                     }
@@ -1663,7 +1949,8 @@ impl SpaceWizApp {
                 }
                 if ui.button("Copy path").clicked() {
                     if let Some(scan) = &self.scan
-                        && let Ok(tree) = scan.tree.read()
+                        && let Ok(tree) = scan.tree.try_read()
+                        && tree.contains(entry.id)
                     {
                         ctx.copy_text(tree.path(entry.id).to_string_lossy().into_owned());
                     }
@@ -1897,7 +2184,8 @@ impl SpaceWizApp {
                     }
                     if ui.button("Copy path").clicked() {
                         if let Some(scan) = &self.scan
-                            && let Ok(tree) = scan.tree.read()
+                            && let Ok(tree) = scan.tree.try_read()
+                            && tree.contains(entry.id)
                         {
                             ctx.copy_text(tree.path(entry.id).to_string_lossy().into_owned());
                         }
@@ -1914,10 +2202,10 @@ impl SpaceWizApp {
             self.enter(id);
         }
         if let Some((id, kind)) = reveal_target {
-            let path = self
-                .scan
-                .as_ref()
-                .and_then(|scan| scan.tree.read().ok().map(|tree| tree.path(id)));
+            let path = self.scan.as_ref().and_then(|scan| {
+                let tree = scan.tree.try_read().ok()?;
+                tree.contains(id).then(|| tree.path(id))
+            });
             if let Some(path) = path {
                 self.show_in_manager(&path, kind);
             }
@@ -1972,6 +2260,7 @@ impl eframe::App for SpaceWizApp {
                 }
             }
         }
+        self.poll_startup_settings();
         if let Some(receiver) = &self.reveal_result {
             match receiver.try_recv() {
                 Ok(result) => {
@@ -1986,6 +2275,7 @@ impl eframe::App for SpaceWizApp {
                 }
             }
         }
+        self.update_watch();
         let location_modal_closed = self.network_draft.is_none();
         if location_modal_closed
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::O))
@@ -2082,7 +2372,7 @@ impl eframe::App for SpaceWizApp {
                 let errors = self
                     .scan
                     .as_ref()
-                    .and_then(|scan| scan.tree.read().ok())
+                    .and_then(|scan| scan.tree.try_read().ok())
                     .map_or_else(Vec::new, |tree| {
                         tree.errors
                             .iter()
@@ -2098,6 +2388,7 @@ impl eframe::App for SpaceWizApp {
                 });
                 ui.label(RichText::new("Showing up to 100 recorded issues.").size(11.0).color(MUTED));
             });
+        self.finish_pending_settings_on_close(ctx);
     }
 }
 
@@ -2111,20 +2402,31 @@ fn sort_entries(entries: &mut [Entry]) {
     entries.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
 }
 
-fn volume_group(
+fn volume_group<T>(
     ui: &mut egui::Ui,
     id: &str,
-    max_height: f32,
-    add_cards: impl FnOnce(&mut egui::Ui, f32),
+    cards: impl IntoIterator<Item = T>,
+    mut add_card: impl FnMut(&mut egui::Ui, T, f32),
 ) {
-    egui::ScrollArea::vertical()
-        .id_salt(id)
-        .max_height(max_height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let width = 224.0_f32.min(ui.available_width());
-            ui.horizontal_wrapped(|ui| add_cards(ui, width));
+    const MIN_CARD_WIDTH: f32 = 150.0;
+    const MAX_CARD_WIDTH: f32 = 224.0;
+
+    let available = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let columns = (((available + gap) / (MIN_CARD_WIDTH + gap)) as usize).max(1);
+    let width = ((available + gap) / columns as f32 - gap)
+        .min(MAX_CARD_WIDTH)
+        .floor();
+    ui.push_id(id, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (index, card) in cards.into_iter().enumerate() {
+                if index > 0 && index.is_multiple_of(columns) {
+                    ui.end_row();
+                }
+                add_card(ui, card, width);
+            }
         });
+    });
 }
 
 fn volume_matches(volume: &Volume, path: &Path) -> bool {
@@ -2145,23 +2447,32 @@ fn remove_shortcut_menu(response: &egui::Response, path: &Path, removed: &mut Op
 }
 
 fn volume_card(ui: &mut egui::Ui, volume: &Volume, width: f32) -> egui::Response {
-    let response = ui.add_sized(
-        [width, if volume.is_network { 78.0 } else { 106.0 }],
-        egui::Button::new("").fill(PANEL).corner_radius(10),
+    let height = if volume.is_network { 78.0 } else { 96.0 };
+    let (_, rect) = ui.allocate_space(Vec2::new(width, height));
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(&volume.path),
+        egui::Sense::click(),
     );
-    let rect = response.rect;
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     if !ui.is_rect_visible(rect) {
         return response;
     }
     let painter = ui.painter().with_clip_rect(rect.shrink(8.0));
-    if response.hovered() || response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.shrink(1.0),
-            9,
-            Stroke::new(1.0_f32, ACCENT),
-            egui::StrokeKind::Inside,
-        );
-    }
+    let outline = if response.hovered() || response.has_focus() {
+        ACCENT
+    } else {
+        LINE
+    };
+    ui.painter().rect(
+        rect,
+        10,
+        PANEL,
+        Stroke::new(1.0_f32, outline),
+        egui::StrokeKind::Inside,
+    );
     icons::draw(
         &painter,
         egui::Rect::from_min_size(rect.min + Vec2::new(16.0, 17.0), Vec2::splat(24.0)),
@@ -2177,15 +2488,17 @@ fn volume_card(ui: &mut egui::Ui, volume: &Volume, width: f32) -> egui::Response
     } else {
         volume.label.clone()
     };
-    let mut title = egui::text::LayoutJob::simple(
-        label,
-        FontId::proportional(17.0),
-        TEXT,
-        (width - 66.0).max(0.0),
-    );
-    title.wrap.max_rows = 1;
-    let title = painter.layout_job(title);
-    painter.galley(rect.min + Vec2::new(52.0, 19.0), title, TEXT);
+    let draw_line = |text: &str, x: f32, y: f32, size, color| {
+        let mut job = egui::text::LayoutJob::simple(
+            text.to_owned(),
+            FontId::proportional(size),
+            color,
+            (rect.width() - x - 16.0).max(0.0),
+        );
+        job.wrap.max_rows = 1;
+        painter.galley(rect.min + Vec2::new(x, y), painter.layout_job(job), color);
+    };
+    draw_line(&label, 52.0, 19.0, 17.0, TEXT);
     let capacity = volume.capacity.filter(|_| !volume.is_network);
     let capacity_text = capacity.map(|capacity| {
         format!(
@@ -2194,17 +2507,11 @@ fn volume_card(ui: &mut egui::Ui, volume: &Volume, width: f32) -> egui::Response
             format_bytes(capacity.total)
         )
     });
-    if let Some(capacity) = capacity {
-        painter.text(
-            rect.min + Vec2::new(16.0, 54.0),
-            Align2::LEFT_TOP,
-            capacity_text.as_deref().unwrap_or_default(),
-            FontId::proportional(12.0),
-            MUTED,
-        );
+    if let Some((capacity, capacity_text)) = capacity.zip(capacity_text.as_deref()) {
+        draw_line(capacity_text, 16.0, 54.0, 12.0, MUTED);
         let bar = egui::Rect::from_min_size(
             rect.min + Vec2::new(16.0, 80.0),
-            Vec2::new((width - 32.0).max(0.0), 5.0),
+            Vec2::new((rect.width() - 32.0).max(0.0), 5.0),
         );
         painter.rect_filled(bar, 3, LINE);
         let used = 1.0 - capacity.free as f64 / capacity.total.max(1) as f64;
@@ -2215,29 +2522,12 @@ fn volume_card(ui: &mut egui::Ui, volume: &Volume, width: f32) -> egui::Response
         painter.rect_filled(fill, 3, ACCENT);
     } else if volume.is_network {
         let target = volume.network_path.as_deref().unwrap_or(&volume.path);
-        let mut detail = egui::text::LayoutJob::simple(
-            target.to_string_lossy().into_owned(),
-            FontId::proportional(12.0),
-            MUTED,
-            (width - 32.0).max(0.0),
-        );
-        detail.wrap.max_rows = 1;
-        painter.galley(
-            rect.min + Vec2::new(16.0, 49.0),
-            painter.layout_job(detail),
-            MUTED,
-        );
+        draw_line(&target.to_string_lossy(), 16.0, 49.0, 12.0, MUTED);
     } else {
-        painter.text(
-            rect.min + Vec2::new(16.0, 64.0),
-            Align2::LEFT_TOP,
-            "Scan volume",
-            FontId::proportional(12.0),
-            ACCENT,
-        );
+        draw_line("Scan volume", 16.0, 64.0, 12.0, ACCENT);
     }
     let description = format!(
-        "Scan {} {}{}",
+        "{label}\nScan {} {}{}",
         if volume.is_network {
             "network location"
         } else {
@@ -2909,6 +3199,66 @@ mod navigation_tests {
     }
 
     #[test]
+    fn live_scan_retains_explorer_navigation_until_the_current_folder_is_removed() {
+        let ctx = egui::Context::default();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "spacewiz-live-navigation-{}-{unique}",
+            std::process::id()
+        ));
+        let folder = root.join("folder");
+        let path = folder.join("keep.txt");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&path, "before").unwrap();
+
+        let mut app = SpaceWizApp::new(&ctx, None);
+        app.begin_scan(root.clone());
+        app.scan.as_ref().unwrap().wait();
+        app.update_scan_view(&ctx, false);
+        let folder_id = app.view.entries[0].id;
+        app.enter(folder_id);
+        let item_id = app.view.entries[0].id;
+        app.selected = Some(item_id);
+        app.filter = "keep".to_owned();
+        app.apply_filter();
+        std::fs::write(&path, "after").unwrap();
+        app.rescan();
+
+        fn update_until(
+            app: &mut SpaceWizApp,
+            ctx: &egui::Context,
+            ready: impl Fn(&SpaceWizApp) -> bool,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !ready(app) {
+                app.update_watch();
+                app.update_scan_view(ctx, false);
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for Explorer update"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        update_until(&mut app, &ctx, |app| app.view.bytes == 5);
+        assert_eq!(app.current, folder_id);
+        assert_eq!(app.selected, Some(item_id));
+        assert_eq!(app.filter, "keep");
+        assert_eq!(app.navigation.locations, [0, folder_id]);
+
+        std::fs::remove_dir_all(&folder).unwrap();
+        update_until(&mut app, &ctx, |app| app.current == 0);
+        assert!(app.selected.is_none());
+        assert_eq!(app.navigation.locations, [0]);
+        drop(app);
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
     fn file_list_keeps_selection_on_idle_and_moves_it_with_navigation_keys() {
         let ctx = egui::Context::default();
         let mut app = SpaceWizApp::new(&ctx, None);
@@ -3233,6 +3583,96 @@ mod volume_card_tests {
         assert!(app.show_scan_dialog);
         assert!(app.network_draft.is_some());
         assert!(app.scan.is_none());
+    }
+
+    #[test]
+    fn location_cards_wrap_and_share_the_parent_scroll_area() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let path = PathBuf::from("a-network-path".repeat(12));
+        let volumes = (0..20)
+            .map(|index| Volume {
+                label: "A drive label that is too long to fit even on the widest card".to_owned(),
+                path: path.join(index.to_string()),
+                capacity: None,
+                is_network: true,
+                network_path: None,
+            })
+            .collect::<Vec<_>>();
+        let draw = |width, events| {
+            let mut cards = Vec::new();
+            let mut scroll = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 220.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    cards.clear();
+                    scroll = Some(egui::ScrollArea::vertical().animated(false).show(ui, |ui| {
+                        volume_group(ui, "test_drives", &volumes, |ui, volume, width| {
+                            cards.push(volume_card(ui, volume, width));
+                        });
+                    }));
+                },
+            );
+            (output, cards, scroll.unwrap())
+        };
+        for (window_width, columns) in [(640.0, 4), (320.0, 2), (128.0, 1)] {
+            let (output, cards, scroll) = draw(window_width, Vec::new());
+            assert_eq!(cards.len(), volumes.len());
+            assert!(scroll.content_size.x <= scroll.inner_rect.width());
+            assert!(scroll.content_size.y > scroll.inner_rect.height());
+            let first = cards[0].rect;
+            for (index, card) in cards.iter().enumerate() {
+                let column = index % columns;
+                let row = index / columns;
+                assert_eq!(card.rect.width(), first.width());
+                assert_eq!(card.rect.left(), cards[column].rect.left());
+                assert_eq!(card.rect.top(), cards[row * columns].rect.top());
+                assert!(card.rect.right() <= scroll.inner_rect.right());
+            }
+            assert!(cards[columns].rect.top() > first.bottom());
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::epaint::Shape::Text(text) if text.galley.elided
+            )));
+        }
+        let (_, cards, _) = draw(640.0, Vec::new());
+        draw(
+            640.0,
+            vec![egui::Event::PointerMoved(cards[0].rect.center())],
+        );
+        let (output, _, _) = draw(640.0, Vec::new());
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::epaint::Shape::Text(text)
+                if !text.galley.elided
+                    && text.galley.text().contains(&volumes[0].label)
+                    && text.galley.text().contains(volumes[0].path.to_str().unwrap())
+        )));
+        draw(128.0, vec![egui::Event::PointerGone]);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for index in 0..5 {
+            let (_, cards, _) = draw(128.0, vec![key(egui::Key::Tab)]);
+            assert!(cards[index].has_focus(), "focus should follow card order");
+        }
+        let (_, cards, scroll) = draw(128.0, vec![key(egui::Key::Enter)]);
+        assert!(scroll.state.offset.y > 0.0);
+        assert!(scroll.inner_rect.contains(cards[4].rect.center()));
+        assert!(cards[4].clicked());
     }
 
     #[test]

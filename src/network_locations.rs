@@ -1,10 +1,10 @@
 //! Locally saved shortcuts. Validation and comparison never inspect a share.
 
-use std::env;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::settings::{config_directory, local_file_options, replace_file, require_regular_file};
 
 const STATE_NAME: &str = "network-locations-v1.txt";
 const LOCK_NAME: &str = "network-locations.lock";
@@ -12,6 +12,7 @@ const MAX_LOCATIONS: usize = 128;
 const MAX_PATH_BYTES: usize = 4_096;
 const MAX_STATE_BYTES: usize = MAX_LOCATIONS * (MAX_PATH_BYTES + 2);
 
+#[derive(Default)]
 pub(crate) struct NetworkLocations {
     directory: Option<PathBuf>,
     locations: Vec<PathBuf>,
@@ -107,7 +108,7 @@ impl NetworkLocations {
         let state_path = directory.join(STATE_NAME);
         let mut state = read_locations(&state_path).map_err(save_error)?;
         if change(&mut state.locations)? {
-            write_locations(directory, &state_path, &state.locations).map_err(save_error)?;
+            write_locations(&state_path, &state.locations).map_err(save_error)?;
             state.warning = None;
         }
         self.locations = state.locations;
@@ -118,30 +119,6 @@ impl NetworkLocations {
 
 fn save_error(error: io::Error) -> String {
     format!("Could not save network locations: {error}")
-}
-
-fn config_directory() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let path = absolute_env("LOCALAPPDATA")?.join("SpaceWiz");
-    #[cfg(target_os = "macos")]
-    let path = home_directory()?.join("Library/Application Support/SpaceWiz");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let path = absolute_env("XDG_CONFIG_HOME")
-        .or_else(|| home_directory().map(|home| home.join(".config")))?
-        .join("spacewiz");
-    Some(path)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn absolute_env(name: &str) -> Option<PathBuf> {
-    env::var_os(name)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-}
-
-#[cfg(unix)]
-fn home_directory() -> Option<PathBuf> {
-    env::home_dir().filter(|path| path.is_absolute())
 }
 
 pub(crate) fn validate_location(input: &str) -> Result<PathBuf, String> {
@@ -299,35 +276,6 @@ struct SavedLocations {
     warning: Option<String>,
 }
 
-fn local_file_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    options
-}
-
-fn require_regular_file(file: &File) -> io::Result<()> {
-    if file.metadata()?.is_file() {
-        Ok(())
-    } else {
-        Err(io::Error::other(
-            "the saved location store needs a regular file",
-        ))
-    }
-}
-
 fn read_locations(path: &Path) -> io::Result<SavedLocations> {
     let file = match local_file_options().open(path) {
         Ok(file) => file,
@@ -369,50 +317,23 @@ fn read_locations(path: &Path) -> io::Result<SavedLocations> {
     Ok(state)
 }
 
-fn write_locations(directory: &Path, state_path: &Path, locations: &[PathBuf]) -> io::Result<()> {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let (temporary_path, mut temporary) = (0..16)
-        .find_map(|_| {
-            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-            let path = directory.join(format!(
-                ".network-locations-{}-{serial}.tmp",
-                std::process::id()
-            ));
-            match local_file_options()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(file) => Some(Ok((path, file))),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(error)),
-            }
-        })
-        .unwrap_or_else(|| {
-            Err(io::Error::other(
-                "could not create a temporary settings file",
-            ))
-        })?;
-    let write = (|| {
+fn write_locations(state_path: &Path, locations: &[PathBuf]) -> io::Result<()> {
+    replace_file(state_path, |temporary| {
         for location in locations {
             let location = location
                 .to_str()
                 .ok_or_else(|| io::Error::other("invalid path encoding"))?;
             writeln!(temporary, "{location}")?;
         }
-        temporary.sync_all()
-    })();
-    drop(temporary);
-    let result = write.and_then(|()| fs::rename(&temporary_path, state_path));
-    if result.is_err() {
-        let _ = fs::remove_file(temporary_path);
-    }
-    result
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[cfg(windows)]
     const FIRST: &str = r"\\spacewiz-offline.invalid\Media";
@@ -517,7 +438,7 @@ mod tests {
         let state_path = fixture.0.join(STATE_NAME);
         fs::create_dir(&state_path).unwrap();
         let locations = [PathBuf::from(FIRST)];
-        assert!(write_locations(&fixture.0, &state_path, &locations).is_err());
+        assert!(write_locations(&state_path, &locations).is_err());
         assert!(state_path.is_dir());
         assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
     }

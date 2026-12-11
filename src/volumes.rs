@@ -28,6 +28,69 @@ pub struct Volume {
 }
 
 #[cfg(windows)]
+pub fn polling_reason(path: &Path) -> Option<&'static str> {
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    let remote = match prefix.kind() {
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+            // SAFETY: root is a NUL-terminated drive root.
+            unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+        }
+        _ => false,
+    };
+    remote.then_some("This location uses a network filesystem.")
+}
+
+#[cfg(target_os = "linux")]
+pub fn polling_reason(path: &Path) -> Option<&'static str> {
+    let Ok(mounts) = std::fs::read("/proc/self/mountinfo") else {
+        return Some("Mount information is unavailable for safe recursive watching.");
+    };
+    if let Some(reason) = linux_polling_reason(&mounts, path) {
+        return Some(reason);
+    }
+    // Resolve parent aliases (for example a symlink to /mnt) before comparing
+    // mount boundaries. This only classifies the location. The scanner still
+    // uses the original user-selected path with its no-follow traversal.
+    let resolved = path
+        .parent()
+        .and_then(|parent| Some(std::fs::canonicalize(parent).ok()?.join(path.file_name()?)));
+    linux_polling_reason(&mounts, resolved.as_deref().unwrap_or(path))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_polling_reason(mounts: &[u8], path: &Path) -> Option<&'static str> {
+    if mountinfo_entries(mounts).any(|mount| {
+        path.starts_with(&mount.path)
+            && (mount.is_network() || matches!(mount.filesystem, b"9p" | b"drvfs"))
+    }) {
+        Some("This location uses a network or shared filesystem.")
+    } else if mountinfo_entries(mounts)
+        .any(|mount| mount.path != path && mount.path.starts_with(path))
+    {
+        // The inotify backend's recursive registration would descend into
+        // mounted filesystems the scanner deliberately excludes.
+        Some("This location contains other mounted filesystems.")
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn polling_reason(path: &Path) -> Option<&'static str> {
+    cached_macos_mounts()
+        .iter()
+        .any(|mount| mount.is_network && path.starts_with(&mount.path))
+        .then_some("This location uses a network filesystem.")
+}
+
+#[cfg(windows)]
 use windows_sys::Win32::System::WindowsProgramming::{
     DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
 };

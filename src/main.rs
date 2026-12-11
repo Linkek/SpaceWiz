@@ -11,6 +11,8 @@ mod finder;
 mod icons;
 mod installed;
 mod network_locations;
+mod scan_resume;
+mod settings;
 mod treemap;
 mod volumes;
 #[cfg(target_os = "windows")]
@@ -22,16 +24,7 @@ use eframe::egui;
 use spacewiz::scanner;
 
 fn main() -> eframe::Result {
-    let initial_scan = std::env::args_os().nth(1).map(PathBuf::from).map(|path| {
-        let scan = scanner::ScanHandle::start(
-            path.clone(),
-            scanner::ScanOptions {
-                stay_on_filesystem: true,
-                ..Default::default()
-            },
-        );
-        (path, scan)
-    });
+    let explicit_scan = std::env::args_os().nth(1).map(PathBuf::from);
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("org.spacewiz.SpaceWiz")
@@ -49,6 +42,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "SpaceWiz",
         native_options,
-        Box::new(move |cc| Ok(Box::new(app::SpaceWizApp::new(&cc.egui_ctx, initial_scan)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::SpaceWizApp::new_desktop(
+                &cc.egui_ctx,
+                explicit_scan,
+            )))
+        }),
     )
 }

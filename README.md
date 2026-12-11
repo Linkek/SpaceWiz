@@ -42,7 +42,7 @@ Download the script for your system and compare its hash with the release manife
 | Windows x64 | [install.ps1](https://github.com/Linkek/SpaceWiz/releases/latest/download/install.ps1) | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` |
 | macOS and Linux | [install.sh](https://github.com/Linkek/SpaceWiz/releases/latest/download/install.sh) | `sh ./install.sh` |
 
-To select a release, pass `-Version v0.3.4` on Windows or `--version v0.3.4` on macOS and Linux. On Windows, pass `-Interactive` to show the setup wizard.
+To select a release, pass `-Version v0.4.0` on Windows or `--version v0.4.0` on macOS and Linux. On Windows, pass `-Interactive` to show the setup wizard.
 
 On Linux, the shell installer adds a desktop launcher and installs both executables in `~/.local/bin`. On macOS, it installs the app in `~/Applications` and links the scanner in `~/.local/bin`.
 
@@ -78,11 +78,19 @@ install -Dm644 share/icons/hicolor/scalable/apps/org.spacewiz.SpaceWiz.svg ~/.lo
 </p>
 <p align="center"><em>Explorer disk map with an illustrative Demo Library.</em></p>
 
+### Keep the map current
+
+After a scan completes, SpaceWiz watches that location for filesystem changes, including while you use Cleaner or Installed apps. Explorer’s map and list update automatically and keep your current folder and selection when they still exist.
+
+The Explorer footer shows **Watching for changes** or **Periodic refresh**. Network locations and filesystems that cannot be watched refresh periodically. Press **F5** to rescan the open location. The map stays available while a refresh runs.
+
+When you reopen SpaceWiz, it starts a fresh scan of the last location you chose. Clear **Remember last scan on startup** under **New scan** to stop automatic startup scans and forget the saved location.
+
 ### Scan a NAS or network share
 
 Open **Network drives** on the Explorer start screen or under **New scan**. Choose a mapped or mounted drive to scan it. For a share you use often, choose **Add network location** to save a shortcut. On Windows, enter a UNC path such as `\\NAS\Photos`. On macOS or Linux, connect to the share in your operating system first, then enter its mounted directory, such as `/Volumes/Photos` or `/mnt/nas/photos`.
 
-Click the saved shortcut to scan using your existing access. To scan once without saving, enter the path in **New scan**. Right-click a saved location and choose **Remove saved shortcut** to remove it from SpaceWiz.
+Click the saved shortcut to scan using your existing access. To scan once without saving, enter the path in **New scan**. Right-click a saved location and choose **Remove saved shortcut** to remove it from SpaceWiz. Local drive and network location cards wrap to fit the window. Hover over a card to see its full name and path.
 
 <details>
 <summary>What the scan measures</summary>

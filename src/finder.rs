@@ -68,11 +68,15 @@ fn search(tree: &RwLock<ScanTree>, term: &str, stop: &AtomicBool) -> Option<Matc
             return None;
         }
         let batch = tree.read().ok()?;
-        for (index, node) in batch.nodes[start..(start + 2048).min(length)]
+        for (index, node) in batch
+            .nodes
+            .get(start..(start + 2048).min(length))?
             .iter()
             .enumerate()
         {
-            if let Some(priority) = rank(&node.name.to_string_lossy(), &query) {
+            if batch.contains(start + index)
+                && let Some(priority) = rank(&node.name.to_string_lossy(), &query)
+            {
                 total += 1;
                 if ranked[priority].len() < LIMIT {
                     ranked[priority].push(start + index);
@@ -84,6 +88,7 @@ fn search(tree: &RwLock<ScanTree>, term: &str, stop: &AtomicBool) -> Option<Matc
     let rows = ranked
         .into_iter()
         .flatten()
+        .filter(|&id| tree.contains(id))
         .take(LIMIT)
         .map(|id| {
             let node = &tree.nodes[id];
@@ -128,6 +133,10 @@ pub struct Finder {
 }
 
 impl Finder {
+    pub fn scan_changed(&mut self) {
+        self.schedule();
+    }
+
     pub fn open(&mut self) {
         self.open = true;
         self.focus = true;

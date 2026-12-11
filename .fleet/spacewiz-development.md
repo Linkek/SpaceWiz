@@ -57,3 +57,13 @@ The Astra High repair scopes cover Cleaner and file manager (astra_audit), scann
 - [x] F30 Packaging research. Three platform reviewers compared native downloads, portable distribution, terminal installers, package-manager updates and managed deployment. Inspection of the shipped Linux GUI confirmed a glibc 2.39 minimum. The proposed release menu gives Windows a direct setup EXE, Linux native DEB/RPM downloads and macOS a universal DMG, alongside shell and PowerShell entry points. Implementation and catalog submissions are pending the user's next development request.
 
 - [x] F31 Match suite installation options, packaging and README navigation. [Verification checklist](suite-install.md)
+
+## Live indexing and desktop search
+
+- [ ] F32 FindWiz incremental publication, progress and watcher continuity (liveindex).
+- [ ] F33 FindWiz first-run local/network drive picker, search during indexing and progress footer (findui).
+- [ ] F34 Windows notification icon, configurable global shortcut and focus-dismissed search (tray).
+- [ ] F35 SpaceWiz automatic live updates and responsive drive card layout (spacewatch, spacecards).
+- [ ] F36 Shared input styling and end-to-end verification across both apps (planner).
+
+The 36,000-file Windows CLI fixture returned its first searchable batch during initial indexing and observed creation, rename and deletion. The drive grid passed one-, two- and four-column sizing and keyboard tests. Unix volume-boundary checks cover nested mounts and selecting a child mount explicitly. Native notification-area acceptance and full release checks are in progress.

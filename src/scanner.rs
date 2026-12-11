@@ -7,10 +7,15 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::path::PathBuf;
+#[cfg(feature = "desktop")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "desktop")]
+pub mod live;
 
 #[cfg(unix)]
 #[path = "scanner/unix.rs"]
@@ -103,6 +108,12 @@ pub struct ScanTree {
 }
 
 impl ScanTree {
+    pub fn contains(&self, id: usize) -> bool {
+        self.nodes
+            .get(id)
+            .is_some_and(|node| id == 0 || !node.name.is_empty())
+    }
+
     pub fn path(&self, id: usize) -> PathBuf {
         let mut names = Vec::new();
         let mut current = id;
@@ -195,6 +206,10 @@ struct Shared {
     errors: AtomicU64,
     bytes: AtomicU64,
     first_results_nanos: AtomicU64,
+    #[cfg(feature = "desktop")]
+    active_directory: Mutex<Option<(Instant, PathBuf)>>,
+    #[cfg(feature = "desktop")]
+    tombstones: AtomicUsize,
 }
 
 pub struct ScanHandle {
@@ -202,8 +217,44 @@ pub struct ScanHandle {
     shared: Arc<Shared>,
 }
 
+impl Shared {
+    fn new(tree: Arc<RwLock<ScanTree>>, started: Instant) -> Self {
+        Self {
+            tree,
+            work: Mutex::new(Work {
+                queue: VecDeque::new(),
+                outstanding: 0,
+            }),
+            available: Condvar::new(),
+            cancel: AtomicBool::new(false),
+            finished: Mutex::new(None),
+            completion: Condvar::new(),
+            started,
+            files: AtomicU64::new(0),
+            directories: AtomicU64::new(0),
+            links: AtomicU64::new(0),
+            mounts: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            first_results_nanos: AtomicU64::new(0),
+            #[cfg(feature = "desktop")]
+            active_directory: Mutex::new(None),
+            #[cfg(feature = "desktop")]
+            tombstones: AtomicUsize::new(0),
+        }
+    }
+}
+
 impl ScanHandle {
     pub fn start(root: PathBuf, options: ScanOptions) -> Self {
+        Self::start_after(root, options, |_| {})
+    }
+
+    fn start_after(
+        root: PathBuf,
+        options: ScanOptions,
+        setup: impl FnOnce(&std::path::Path) + Send + 'static,
+    ) -> Self {
         // Components remove trailing separators and `/.` before lstat, which
         // would otherwise resolve a Unix directory symlink. Parent components
         // stay intact because resolving them could change symlink semantics.
@@ -228,27 +279,10 @@ impl ScanHandle {
             wide_folders: HashMap::new(),
             reclassifications: HashMap::new(),
         }));
-        let shared = Arc::new(Shared {
-            tree: Arc::clone(&tree),
-            work: Mutex::new(Work {
-                queue: VecDeque::new(),
-                outstanding: 0,
-            }),
-            available: Condvar::new(),
-            cancel: AtomicBool::new(false),
-            finished: Mutex::new(None),
-            completion: Condvar::new(),
-            started: Instant::now(),
-            files: AtomicU64::new(0),
-            directories: AtomicU64::new(0),
-            links: AtomicU64::new(0),
-            mounts: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
-            first_results_nanos: AtomicU64::new(0),
-        });
+        let shared = Arc::new(Shared::new(Arc::clone(&tree), Instant::now()));
         let scan = Arc::clone(&shared);
         let coordinator = thread::Builder::new().spawn(move || {
+            setup(&root);
             let root = initialize(&scan, root, options);
             let workers = if options.threads == 0 {
                 thread::available_parallelism()
@@ -280,6 +314,29 @@ impl ScanHandle {
                 Some(shared.started.elapsed());
         }
         Self { tree, shared }
+    }
+
+    #[cfg(feature = "desktop")]
+    fn from_snapshot(snapshot: ScanTree, previous: &Shared) -> Self {
+        let tree = Arc::new(RwLock::new(snapshot));
+        let shared = Shared::new(Arc::clone(&tree), previous.started);
+        for (next, old) in [
+            (&shared.files, &previous.files),
+            (&shared.directories, &previous.directories),
+            (&shared.links, &previous.links),
+            (&shared.mounts, &previous.mounts),
+            (&shared.errors, &previous.errors),
+            (&shared.bytes, &previous.bytes),
+            (&shared.first_results_nanos, &previous.first_results_nanos),
+        ] {
+            next.store(old.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        *shared.finished.lock().unwrap_or_else(|e| e.into_inner()) =
+            *previous.finished.lock().unwrap_or_else(|e| e.into_inner());
+        Self {
+            tree,
+            shared: Arc::new(shared),
+        }
     }
 
     pub fn cancel(&self) {
@@ -330,6 +387,16 @@ impl ScanHandle {
                 .wait(finished)
                 .unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn active_directory(&self) -> Option<PathBuf> {
+        self.shared
+            .active_directory
+            .try_lock()
+            .ok()?
+            .as_ref()
+            .map(|(_, path)| path.clone())
     }
 }
 
@@ -472,6 +539,14 @@ struct Entry {
 }
 
 fn scan_directory(scan: &Shared, root: &ScanRoot, task: &DirectoryTask) {
+    #[cfg(feature = "desktop")]
+    if let Ok(mut active) = scan.active_directory.try_lock()
+        && active
+            .as_ref()
+            .is_none_or(|(last, _)| last.elapsed() >= Duration::from_millis(150))
+    {
+        *active = Some((Instant::now(), task.path.clone()));
+    }
     if let Err(error) = read_directory(scan, root, task) {
         #[cfg(unix)]
         if error.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error()) {
