@@ -105,8 +105,9 @@ case "$asset" in
         tar -xzf "$scratch/$asset" -C "$payload" \
             spacewiz spacewiz-scan LICENSE THIRD-PARTY-NOTICES.txt COPYRIGHT-library.html "$launcher" "$icon"
         for file in spacewiz spacewiz-scan LICENSE THIRD-PARTY-NOTICES.txt COPYRIGHT-library.html "$launcher" "$icon"; do
-            [ -f "$payload/$file" ] && [ ! -L "$payload/$file" ] ||
+            if [ ! -f "$payload/$file" ] || [ -L "$payload/$file" ]; then
                 fail "The package does not contain a regular file at $file."
+            fi
         done
 
         executable=$(printf '%s\n' "$bin/spacewiz" |
@@ -136,15 +137,16 @@ case "$asset" in
         install -d "$applications"
         acquire_lock "$applications/.spacewiz-install.lock"
         if [ -e "$app" ] || [ -L "$app" ]; then
-            [ -d "$app" ] && [ ! -L "$app" ] || fail "An unrelated application already exists at $app."
+            if [ ! -d "$app" ] || [ -L "$app" ]; then fail "An unrelated application already exists at $app."; fi
             existing_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null || true)
             [ "$existing_id" = org.spacewiz.SpaceWiz ] || fail "An unrelated application already exists at $app."
         fi
         scanner=$bin/spacewiz-scan
         scanner_target=$app/Contents/MacOS/spacewiz-scan
         if [ -e "$scanner" ] || [ -L "$scanner" ]; then
-            [ -L "$scanner" ] && [ "$(readlink "$scanner")" = "$scanner_target" ] ||
+            if [ ! -L "$scanner" ] || [ "$(readlink "$scanner")" != "$scanner_target" ]; then
                 fail "An unrelated command already exists at $scanner."
+            fi
         fi
         install_work=$(mktemp -d "$applications/.spacewiz.XXXXXXXX")
         ditto "$mounted/SpaceWiz.app" "$install_work/SpaceWiz.app"
@@ -162,4 +164,4 @@ case "$asset" in
         printf 'SpaceWiz is available at %s.\n' "$app"
         ;;
 esac
-printf '%s\n' 'Run "$HOME/.local/bin/spacewiz-scan" --help, or add "$HOME/.local/bin" to PATH.'
+printf 'Run "%s/spacewiz-scan" --help, or add "%s" to PATH.\n' "$bin" "$bin"

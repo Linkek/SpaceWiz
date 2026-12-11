@@ -36,7 +36,7 @@
     "image": "https://linkek.github.io/SpaceWiz/assets/social-card.png",
     "operatingSystem": ["Windows", "macOS", "Linux"],
     "applicationCategory": "UtilitiesApplication",
-    "softwareVersion": "0.3.3",
+    "softwareVersion": "0.3.4",
     "license": "https://github.com/Linkek/SpaceWiz/blob/main/LICENSE",
     "downloadUrl": "https://github.com/Linkek/SpaceWiz/releases/latest",
     "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD", "url": "https://github.com/Linkek/SpaceWiz/releases/latest"}
@@ -134,17 +134,49 @@
 
     <section class="download-section section-space" id="download" aria-labelledby="download-title">
       <div class="shell">
-        <div class="download-heading"><div><h2 id="download-title">Download SpaceWiz.</h2></div><p>Version <strong>0.3.3</strong><br>Free native app and terminal scanner.</p></div>
+        <div class="download-heading"><div><h2 id="download-title">Download SpaceWiz.</h2></div><p>Version <strong>0.3.4</strong><br>Free native app and terminal scanner.</p></div>
         <div class="download-grid">
-          <article class="download-card"><span class="os-name">Windows</span><h3>Windows x64</h3><p>Extract the ZIP and open <code>spacewiz.exe</code>.</p><a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-pc-windows-msvc.zip">Download for Windows <span>ZIP</span></a></article>
-          <article class="download-card"><span class="os-name">macOS</span><h3>Apple Silicon</h3><p>For Macs with Apple M-series chips. Extract and open <code>SpaceWiz.app</code>.</p><a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-aarch64-apple-darwin.tar.gz">Download for Apple Silicon <span>TAR.GZ</span></a></article>
-          <article class="download-card"><span class="os-name">macOS</span><h3>Intel</h3><p>For Intel-based Macs. Extract and open <code>SpaceWiz.app</code>.</p><a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-apple-darwin.tar.gz">Download for Intel Mac <span>TAR.GZ</span></a></article>
-          <article class="download-card"><span class="os-name">Linux</span><h3>Linux x64</h3><p>Built on Ubuntu 24.04. Extract and run <code>./spacewiz</code>.</p><a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-unknown-linux-gnu.tar.gz">Download for Linux <span>TAR.GZ</span></a></article>
+          <article class="download-card">
+            <h3>Windows x64</h3>
+            <p>Run the setup program or extract the portable ZIP and open <code>spacewiz.exe</code>.</p>
+            <div class="download-options">
+              <a class="download-button download-primary" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-windows-x64-setup.exe">Windows setup <span>EXE</span></a>
+              <a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-pc-windows-msvc.zip">Portable ZIP <span>ZIP</span></a>
+            </div>
+          </article>
+          <article class="download-card">
+            <h3>macOS</h3>
+            <p>The universal disk image works on Apple Silicon and Intel Macs. Drag the app into Applications or open it from an extracted archive.</p>
+            <div class="download-options">
+              <a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-macos-universal.dmg">Universal disk image <span>DMG</span></a>
+              <a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-macos-apple-silicon.dmg">Apple Silicon disk image <span>DMG</span></a>
+              <a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-macos-intel.dmg">Intel disk image <span>DMG</span></a>
+              <a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-aarch64-apple-darwin.tar.gz">Portable for Apple Silicon <span>TAR.GZ</span></a>
+              <a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-apple-darwin.tar.gz">Portable for Intel <span>TAR.GZ</span></a>
+            </div>
+          </article>
+          <article class="download-card">
+            <h3>Linux x64</h3>
+            <p>Install the package for your distribution or extract the archive and run <code>./spacewiz</code>.</p>
+            <div class="download-options">
+              <a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-linux-x64.deb">Debian and Ubuntu <span>DEB</span></a>
+              <a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-linux-x64.rpm">Fedora <span>RPM</span></a>
+              <a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-unknown-linux-gnu.tar.gz">Portable archive <span>TAR.GZ</span></a>
+            </div>
+          </article>
+          <article class="download-card">
+            <h3>Install from a terminal</h3>
+            <p>Download the script for your system and run it from PowerShell or a shell.</p>
+            <div class="download-options">
+              <a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/install.ps1">PowerShell installer for Windows <span>PS1</span></a>
+              <a class="download-button" href="https://github.com/Linkek/SpaceWiz/releases/latest/download/install.sh">Shell installer for macOS and Linux <span>SH</span></a>
+            </div>
+          </article>
         </div>
-        <div class="release-links"><a href="https://github.com/Linkek/SpaceWiz/releases/latest">Release notes</a><a href="https://github.com/Linkek/SpaceWiz/releases/latest/download/SHA256SUMS.txt">SHA-256 checksums</a><a href="https://github.com/Linkek/SpaceWiz#terminal-scanner">Terminal scanner</a></div>
+        <div class="release-links"><a href="https://github.com/Linkek/SpaceWiz/releases/latest">Release notes</a><a href="https://github.com/Linkek/SpaceWiz/releases/latest/download/SHA256SUMS.txt">SHA-256 checksums</a><a href="https://github.com/Linkek/SpaceWiz#build-from-source">Build from source</a><a href="https://github.com/Linkek/SpaceWiz#terminal-scanner">Terminal scanner</a></div>
         <div class="setup-notes">
           <details><summary>Opening the macOS download</summary><p>The macOS app bundles are unsigned and unnotarized. macOS may ask you to review the downloaded app before opening it. Follow Apple’s current guidance and only open a download you trust. <a href="https://support.apple.com/en-us/102445">Apple’s guide to opening downloaded apps</a></p></details>
-          <details><summary>Windows or Linux setup help</summary><p>If Windows reports a missing <code>VCRUNTIME140.dll</code>, install Microsoft’s Visual C++ x64 Redistributable. Linux needs a working OpenGL/EGL setup under Wayland or X11. If X11 reports a missing <code>libxkbcommon-x11.so</code>, install <code>libxkbcommon-x11-0</code> on Ubuntu or Debian. If your desktop has no file picker portal, enter a path under New scan. <a href="https://github.com/Linkek/SpaceWiz#download">Read the setup notes</a></p></details>
+          <details><summary>Windows or Linux setup help</summary><p>If Windows reports a missing <code>VCRUNTIME140.dll</code>, install Microsoft’s Visual C++ x64 Redistributable. Linux needs a working OpenGL/EGL setup under Wayland or X11. If X11 reports a missing <code>libxkbcommon-x11.so</code>, install <code>libxkbcommon-x11-0</code> on Ubuntu or Debian. If your desktop has no file picker portal, enter a path under New scan. <a href="https://github.com/Linkek/SpaceWiz#install">Read the setup notes</a></p></details>
         </div>
       </div>
     </section>

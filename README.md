@@ -1,4 +1,4 @@
-<h1 align="center">SpaceWiz</h1>
+<h1 align="center"><img src="assets/spacewiz.svg" width="48" height="48" alt=""><br>SpaceWiz</h1>
 <p align="center"><strong>Find what’s taking up space.</strong></p>
 <p align="center">
   Scan a whole drive. Click the biggest block. See what’s inside.<br>
@@ -7,33 +7,55 @@
 <p align="center">
   <a href="https://github.com/Linkek/SpaceWiz/releases/latest"><strong>Download SpaceWiz</strong></a>
   · <a href="https://linkek.github.io/SpaceWiz/">Try the disk map demo</a>
+  · <a href="#terminal-scanner">Terminal scanner</a>
   · <a href="#keyboard-shortcuts">Keyboard shortcuts</a>
 </p>
-<p align="center">
-  <img src="site/assets/social-card.png" width="720" alt="SpaceWiz disk space analyzer for Windows, macOS, and Linux, illustrated with a teal disk map.">
-</p>
+<p align="center"><img src="site/assets/social-card.png" width="720" alt="SpaceWiz disk space analyzer for Windows, macOS, and Linux, illustrated with a teal disk map."></p>
 
 | [Explorer](#explore-a-drive) | [Cleaner](#review-caches) | [Installed apps](#manage-installed-apps) |
 | --- | --- | --- |
 | Follow large folders and files in a live, nested disk map. | Preview old cache files and choose what to clear. | Compare app sizes and review how each app can be removed. |
 
-## Download
+<a name="download"></a>
 
-SpaceWiz **0.3.3** includes the desktop app and the [terminal scanner](#terminal-scanner) in every archive. Pick yours or browse the [latest release](https://github.com/Linkek/SpaceWiz/releases/latest) for release notes.
+## Install
 
-| Your computer | Download | After extracting |
+Each package includes the desktop app and the [terminal scanner](#terminal-scanner).
+
+| System | Install | Portable |
 | --- | --- | --- |
-| Windows x64 | [ZIP](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-pc-windows-msvc.zip) | Open `spacewiz.exe`. |
-| Linux x64 | [TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-unknown-linux-gnu.tar.gz) | Run `./spacewiz`. |
-| Mac with Apple Silicon | [TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-aarch64-apple-darwin.tar.gz) | Open `SpaceWiz.app`. |
-| Mac with Intel | [TAR.GZ](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-apple-darwin.tar.gz) | Open `SpaceWiz.app`. |
+| Windows x64 | [Setup EXE](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-windows-x64-setup.exe) | [ZIP](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-pc-windows-msvc.zip) |
+| macOS with Apple Silicon | [Universal DMG](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-macos-universal.dmg) · [Apple Silicon DMG](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-macos-apple-silicon.dmg) | [Apple Silicon tar archive](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-aarch64-apple-darwin.tar.gz) |
+| macOS with Intel | [Universal DMG](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-macos-universal.dmg) · [Intel DMG](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-macos-intel.dmg) | [Intel tar archive](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-apple-darwin.tar.gz) |
+| Linux x64 | [DEB](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-linux-x64.deb) · [RPM](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-linux-x64.rpm) | [Tar archive](https://github.com/Linkek/SpaceWiz/releases/latest/download/spacewiz-x86_64-unknown-linux-gnu.tar.gz) |
+
+- **Windows.** Run the setup EXE or extract the ZIP and open `spacewiz.exe`.
+- **macOS.** Open a DMG and drag SpaceWiz into Applications, or extract the tar archive and open `SpaceWiz.app`.
+- **Linux.** Install the download with `sudo apt install ./spacewiz-linux-x64.deb` on Debian-based systems or `sudo dnf install ./spacewiz-linux-x64.rpm` on Fedora. From the extracted tar archive, run `./spacewiz`.
+
+### Scripted installation
+
+Download the script for your system and compare its hash with the release manifest before running it. The scripts use the latest release by default and verify the downloaded package.
+
+| System | Script | Run after downloading |
+| --- | --- | --- |
+| Windows x64 | [install.ps1](https://github.com/Linkek/SpaceWiz/releases/latest/download/install.ps1) | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` |
+| macOS and Linux | [install.sh](https://github.com/Linkek/SpaceWiz/releases/latest/download/install.sh) | `sh ./install.sh` |
+
+To select a release, pass `-Version v0.3.4` on Windows or `--version v0.3.4` on macOS and Linux. On Windows, pass `-Interactive` to show the setup wizard.
+
+On Linux, the shell installer adds a desktop launcher and installs both executables in `~/.local/bin`. On macOS, it installs the app in `~/Applications` and links the scanner in `~/.local/bin`.
+
+### Release notes and verification
+
+Compare the downloaded file’s SHA-256 hash with the entry for that filename in the manifest. Use `Get-FileHash` in PowerShell, `shasum -a 256` on macOS, or `sha256sum` on Linux. [Release notes](https://github.com/Linkek/SpaceWiz/releases/latest) · [SHA-256 manifest](https://github.com/Linkek/SpaceWiz/releases/latest/download/SHA256SUMS.txt) · [Build from source](#build-from-source)
 
 <details>
-<summary>Platform requirements and Linux app menu setup</summary>
+<summary>Platform requirements, signing, and Linux app menu setup</summary>
 
-- **Windows.** Vertical mouse wheel scrolling follows the Windows mouse setting. If the app reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/#latest-supported-redistributable-version).
+- **Windows.** Setup installs for the current user, adds a Start menu shortcut, and puts the scanner on the user’s `PATH`. The Windows executables are unsigned, so SmartScreen may show a prompt. Vertical mouse wheel scrolling follows the Windows mouse setting. If the app reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/#latest-supported-redistributable-version).
 - **Linux.** The archive is built on Ubuntu 24.04 and uses OpenGL/EGL on Wayland or X11. If X11 startup reports a missing `libxkbcommon-x11.so`, run `sudo apt install libxkbcommon-x11-0` on Ubuntu or Debian. If the file picker is unavailable, enter a location in **New scan**. Older distributions may need a [build from source](#build-from-source).
-- **macOS.** The bundles are unsigned and unnotarized. For a Gatekeeper prompt, see [Apple’s instructions for opening an app from an unidentified developer](https://support.apple.com/en-us/102445).
+- **macOS.** The DMG app bundles are ad-hoc signed and ship without Apple notarization. For a Gatekeeper prompt, see [Apple’s instructions for opening an app from an unidentified developer](https://support.apple.com/en-us/102445).
 
 To add SpaceWiz to the Linux desktop app menu, run these commands from the extracted archive with `~/.local/bin` on your desktop session’s `PATH`.
 
@@ -123,7 +145,7 @@ Entries without a supported direct removal method are marked **Unavailable** and
 
 ## Terminal scanner
 
-Run `spacewiz-scan` from the extracted archive. Use one starting path per scan.
+Run `spacewiz-scan` from a terminal or use the executable from the extracted archive. On Windows, open a new terminal to pick up the installer’s `PATH` change. The macOS disk images ship the scanner in `SpaceWiz.app/Contents/MacOS/`. On macOS and Linux, the shell installer adds the scanner under `~/.local/bin`. Use one starting path per scan.
 
 ```powershell
 .\spacewiz-scan.exe 'C:\'
@@ -157,7 +179,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 ```
 
-## FindWiz
+<a name="findwiz"></a>
+
+## Companion app
 
 [FindWiz](https://linkek.github.io/FindWiz/) is SpaceWiz’s companion for indexed filename search from your desktop or terminal.
 
