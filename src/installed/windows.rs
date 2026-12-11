@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Command;
 use std::ptr::{null, null_mut};
@@ -14,7 +15,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_INSTALL_USEREXIT, ERROR_NO_MORE_ITEMS,
     ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, ERROR_SUCCESS_REBOOT_REQUIRED, ERROR_UNKNOWN_PRODUCT,
 };
-use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW};
 use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
     INSTALLPROPERTY_INSTALLEDPRODUCTNAME, INSTALLPROPERTY_PRODUCTSTATE, MSIINSTALLCONTEXT,
     MSIINSTALLCONTEXT_MACHINE, MSIINSTALLCONTEXT_USERMANAGED, MSIINSTALLCONTEXT_USERUNMANAGED,
@@ -31,7 +32,7 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 mod commands;
 mod elevation;
 mod icons;
-use commands::{NativeCommand, RegisteredCommand};
+use commands::{NativeCommand, RegisteredCommand, StartedProcess};
 pub(crate) use icons::{IconSource, load_icon};
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -509,8 +510,16 @@ fn normalized_local(path: &Path) -> Option<PathBuf> {
     if !fixed_drive(path) {
         return None;
     }
+    // A fixed-drive path can cross a junction to a network share. Inspect each
+    // component without following it before opening anything beneath it.
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let metadata = std::fs::symlink_metadata(ancestor).ok()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
     let canonical = path.canonicalize().ok()?;
-    // canonicalize resolves symlinks/junctions and returns the DOS path with a verbatim prefix.
+    // canonicalize returns the DOS path with a verbatim prefix.
     let canonical = canonical.to_str()?;
     let path = PathBuf::from(canonical.strip_prefix(r"\\?\").unwrap_or(canonical));
     fixed_drive(&path).then_some(path)
@@ -803,36 +812,28 @@ fn run_plan(
         Plan::Msi(product) => {
             let system = windows_directory(GetSystemDirectoryW)
                 .ok_or_else(|| "Could not locate Windows Installer.".to_owned())?;
-            let status = Command::new(system.join("msiexec.exe"))
+            let process = Command::new(system.join("msiexec.exe"))
                 .current_dir(&system)
                 .args(msi_arguments(&product))
-                .status();
-            match status.map(|value| value.code().map(|code| code as u32)) {
-                Ok(code) => executable_finished(app, "Windows Installer", code),
-                Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED as i32) => Ok(
-                    Outcome::Cancelled(format!("Uninstall of {} was cancelled.", app.name)),
+                .spawn();
+            match process {
+                Ok(child) => executable_finished(
+                    app,
+                    "Windows Installer",
+                    StartedProcess::Direct(child).wait(),
                 ),
-                Err(error) => Err(format!(
-                    "Could not open Windows Installer for {} — {error}",
-                    app.name
-                )),
+                Err(error) => start_error(app, "Windows Installer", error),
             }
         }
         Plan::Vendor(command) | Plan::Bundle(command) => {
             let provider = "The registered uninstaller";
             match command.spawn(machine_key) {
-                Ok(process) => match process.wait() {
-                    Ok(code) => executable_finished(app, provider, code),
-                    Err(error) => Err(format!(
-                        "{provider} started for {}. Could not read its result — {error}",
-                        app.name
-                    )),
-                },
+                Ok(process) => executable_finished(app, provider, process.wait()),
                 Err(error) => start_error(app, provider, error),
             }
         }
         Plan::Steam(command) => match command.spawn(None) {
-            Ok(_) => Ok(Outcome::Launched(format!(
+            Ok(_) => Ok(Outcome::launched(format!(
                 "Sent the uninstall request for {} to Steam. Follow any prompts in Steam. SpaceWiz will check the registration.",
                 app.name
             ))),
@@ -858,8 +859,17 @@ fn start_error(app: &InstalledApp, provider: &str, error: io::Error) -> Result<O
 fn executable_finished(
     app: &InstalledApp,
     provider: &str,
-    code: Option<u32>,
+    status: io::Result<Option<u32>>,
 ) -> Result<Outcome, String> {
+    let code = match status {
+        Ok(code) => code,
+        Err(error) => {
+            return Ok(Outcome::launched(format!(
+                "{provider} started for {}. Windows could not read its result ({error}). SpaceWiz will check the registration.",
+                app.name
+            )));
+        }
+    };
     let reboot = if code == Some(ERROR_SUCCESS_REBOOT_REQUIRED) {
         " A restart is required to finish."
     } else {
@@ -871,11 +881,11 @@ fn executable_finished(
                 "Windows no longer lists {} as installed.{reboot}",
                 app.name
             ))),
-            Ok(false) => Ok(Outcome::Launched(format!(
+            Ok(false) => Ok(Outcome::launched(format!(
                 "{provider} finished, and Windows still lists {}. SpaceWiz will check the registration again.{reboot}",
                 app.name
             ))),
-            Err(error) => Ok(Outcome::Launched(format!(
+            Err(error) => Ok(Outcome::launched(format!(
                 "{provider} finished for {}.{reboot} {error}",
                 app.name
             ))),
@@ -888,7 +898,7 @@ fn executable_finished(
             "{provider} reported exit code {code} while removing {}.",
             app.name
         )),
-        None => Ok(Outcome::Launched(format!(
+        None => Ok(Outcome::launched(format!(
             "{provider} started for {}. Follow its prompts. SpaceWiz will check the registration.",
             app.name
         ))),
@@ -982,10 +992,8 @@ mod tests {
         assert_eq!(msi_arguments(product), ["/x", product, "/norestart"]);
     }
 
-    #[test]
-    fn app_identity_tracks_the_registration_and_resolved_plan() {
-        let subkey = "Example:User";
-        let mut registration = Registration {
+    fn sample_registration() -> Registration {
+        Registration {
             name: "Example".to_owned(),
             version: "1.0".to_owned(),
             publisher: "Example Publisher".to_owned(),
@@ -997,7 +1005,23 @@ mod tests {
             size_kib: Some(12),
             msi: false,
             no_remove: false,
-        };
+        }
+    }
+
+    #[test]
+    fn launched_process_with_unknown_status_stays_pending() {
+        let app = sample_registration().app("Fixture", Scope::User, "64", &Plan::Unavailable);
+        let error = io::Error::other("status unavailable");
+        let result = executable_finished(&app, "Fixture", Err(error)).unwrap();
+        assert!(
+            matches!(result, Outcome::Launched {message, operation: None} if message.contains("status unavailable"))
+        );
+    }
+
+    #[test]
+    fn app_identity_tracks_the_registration_and_resolved_plan() {
+        let subkey = "Example:User";
+        let mut registration = sample_registration();
         let reviewed = registration.app(subkey, Scope::User, "64", &Plan::Unavailable);
         let updated_plan = Plan::Msi("{000C1109-0000-0000-C000-000000000046}".to_owned());
         let replaced = registration.app(subkey, Scope::User, "64", &updated_plan);

@@ -17,8 +17,8 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetBinaryTypeW, GetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, FILE_EXECUTE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetBinaryTypeW, GetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::SystemInformation::{
@@ -387,7 +387,7 @@ impl NativeCommand {
             ));
         }
         // Disallow write and delete sharing until the reviewed image has been started.
-        let file = open_attributes(path, FILE_SHARE_READ)?;
+        let file = open_for_launch(path)?;
         if file_stamp(&file)? != self.executable.stamp {
             return Err(io::Error::other(super::STALE));
         }
@@ -437,11 +437,11 @@ impl Executable {
         {
             return None;
         }
-        let file = open_attributes(
-            &path,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        )
-        .ok()?;
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+            .ok()?;
         Some(Self {
             path,
             stamp: file_stamp(&file).ok()?,
@@ -458,10 +458,10 @@ struct FileStamp {
     modified: (u32, u32),
 }
 
-fn open_attributes(path: &Path, share: u32) -> io::Result<File> {
+fn open_for_launch(path: &Path) -> io::Result<File> {
     OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(share)
+        .access_mode(FILE_EXECUTE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
         .open(path)
 }
 
@@ -620,6 +620,41 @@ mod tests {
             assert_eq!(native.tail, args);
         }
         let executable = directory.0.join("Uninstall Sample App.exe");
+        let open_for_change = |access| OpenOptions::new().access_mode(access).open(&executable);
+        let change_access = [
+            windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA,
+            windows_sys::Win32::Storage::FileSystem::DELETE,
+        ];
+        let pin = open_for_launch(&executable).unwrap();
+        assert!(File::open(&executable).is_ok());
+        for access in change_access {
+            assert_eq!(
+                open_for_change(access).unwrap_err().raw_os_error(),
+                Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+            );
+        }
+        drop(pin);
+        assert!(
+            change_access
+                .into_iter()
+                .all(|access| open_for_change(access).is_ok())
+        );
+
+        let junction = directory.0.join("alias");
+        let output = Command::new("cmd")
+            .current_dir(&directory.0)
+            .args(["/D", "/C", "mklink", "/J", "alias", "."])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let through_junction = junction.join(executable.file_name().unwrap());
+        let resolved = Executable::resolve(&through_junction);
+        std::fs::remove_dir(&junction).unwrap();
+        assert!(resolved.is_none());
         let command = format!("\"{}\" /allusers", executable.display());
         assert!(
             RegisteredCommand::parse(&command)

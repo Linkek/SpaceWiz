@@ -63,9 +63,13 @@ struct CacheCatalog {
     #[cfg(unix)]
     home: Option<PathBuf>,
     targets: BTreeMap<PathBuf, TargetSpec>,
+    inspected_profiles: usize,
+    discovery_limited: bool,
 }
 
-pub(crate) fn discover_cache_roots() -> Vec<TargetSpec> {
+const MAX_PROFILE_ENTRIES: usize = 4096;
+
+pub(crate) fn discover_cache_roots() -> (Vec<TargetSpec>, bool) {
     let dirs = user_dirs();
     let mut catalog = CacheCatalog {
         #[cfg(unix)]
@@ -76,10 +80,33 @@ pub(crate) fn discover_cache_roots() -> Vec<TargetSpec> {
     gpu::discover(&mut catalog, &dirs);
     development::discover(&mut catalog, &dirs);
     additional::discover(&mut catalog, &dirs);
-    catalog.targets.into_values().collect()
+    (
+        catalog.targets.into_values().collect(),
+        catalog.discovery_limited,
+    )
 }
 
 impl CacheCatalog {
+    fn visit_profile_entries(
+        &mut self,
+        root: &Path,
+        mut visit: impl FnMut(&mut Self, fs::DirEntry),
+    ) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries {
+            if self.inspected_profiles >= MAX_PROFILE_ENTRIES {
+                self.discovery_limited = true;
+                break;
+            }
+            self.inspected_profiles += 1;
+            if let Ok(entry) = entry {
+                visit(self, entry);
+            }
+        }
+    }
+
     fn add(&mut self, base: &Path, relative: &str, kind: TargetKind, name: &str) {
         self.add_target(
             base,

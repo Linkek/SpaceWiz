@@ -35,49 +35,59 @@ fn layout(items: &[(usize, u64)], bounds: Rect) -> Vec<Tile> {
 /// callers need to distinguish the combined tile.
 #[cfg(test)]
 pub fn layout_limited(items: &[(usize, u64)], bounds: Rect, max_tiles: usize) -> Vec<Tile> {
-    layout_iter_limited(items.iter().copied(), bounds, max_tiles)
+    let mut ranked: Vec<_> = items
+        .iter()
+        .copied()
+        .filter(|&(_, bytes)| bytes > 0)
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let total = ranked.iter().map(|&(_, bytes)| u128::from(bytes)).sum();
+    layout_ranked(
+        ranked.iter().copied(),
+        ranked.len(),
+        total,
+        bounds,
+        max_tiles,
+    )
 }
 
-pub fn layout_iter_limited(
-    items: impl IntoIterator<Item = (usize, u64)>,
+/// The caller supplies the largest positive weights in descending order and
+/// totals for all positive children. Only the visible prefix is consumed.
+pub fn layout_ranked(
+    largest: impl IntoIterator<Item = (usize, u64)>,
+    count: usize,
+    total_bytes: u128,
     bounds: Rect,
     max_tiles: usize,
 ) -> Vec<Tile> {
     if max_tiles == 0 || !bounds.is_finite() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
         return Vec::new();
     }
-
-    let mut sorted: Vec<Item> = items
-        .into_iter()
-        .filter(|(_, bytes)| *bytes > 0)
-        .map(|(id, bytes)| Item {
+    let take = if count > max_tiles {
+        max_tiles - 1
+    } else {
+        count
+    };
+    let mut sorted = Vec::with_capacity(count.min(max_tiles));
+    let mut remaining_bytes = total_bytes;
+    for (id, bytes) in largest.into_iter().take(take) {
+        remaining_bytes -= u128::from(bytes);
+        sorted.push(Item {
             id,
             bytes,
             items: 1,
             weight: bytes as f64,
-        })
-        .collect();
-    if sorted.len() > max_tiles {
-        // Selection is linear in the directory's entry count. Only the small
-        // visible prefix needs sorting when a folder holds millions of files.
-        sorted.select_nth_unstable_by(max_tiles - 1, |a, b| {
-            b.bytes.cmp(&a.bytes).then(a.id.cmp(&b.id))
         });
-        let tail = &sorted[max_tiles - 1..];
-        let combined = Item {
-            id: REMAINDER_ID,
-            bytes: tail
-                .iter()
-                .fold(0_u64, |sum, item| sum.saturating_add(item.bytes)),
-            items: tail.len(),
-            // Keep the true floating-point weight even if the public byte
-            // counter saturates for synthetic inputs whose sum exceeds u64.
-            weight: tail.iter().map(|item| item.weight).sum(),
-        };
-        sorted.truncate(max_tiles - 1);
-        sorted.push(combined);
     }
-    sorted.sort_unstable_by(|a, b| b.weight.total_cmp(&a.weight).then(a.id.cmp(&b.id)));
+    if count > max_tiles {
+        sorted.push(Item {
+            id: REMAINDER_ID,
+            bytes: remaining_bytes.min(u128::from(u64::MAX)) as u64,
+            items: count - take,
+            weight: remaining_bytes as f64,
+        });
+        sorted.sort_unstable_by(|a, b| b.weight.total_cmp(&a.weight).then(a.id.cmp(&b.id)));
+    }
 
     let total: f64 = sorted.iter().map(|item| item.weight).sum();
     if total <= 0.0 {
@@ -251,6 +261,21 @@ mod tests {
         let remainder = tiles.iter().find(|tile| tile.id == REMAINDER_ID).unwrap();
         assert_eq!((remainder.bytes, remainder.items), (30, 2));
         assert!((remainder.rect.area() / bounds().area() - 0.3).abs() < 0.00001);
+    }
+
+    #[test]
+    fn ranked_layout_reads_only_visible_children_and_preserves_a_wide_tail() {
+        let bytes = u64::MAX;
+        let largest = [(0, bytes), (1, bytes)]
+            .into_iter()
+            .chain(std::iter::from_fn(|| {
+                panic!("read past the visible prefix")
+            }));
+        let tiles = layout_ranked(largest, 1_000_002, u128::from(bytes) * 3, bounds(), 3);
+        assert_geometry(&tiles, bounds());
+        let remainder = tiles.iter().find(|tile| tile.id == REMAINDER_ID).unwrap();
+        assert_eq!((remainder.items, remainder.bytes), (1_000_000, bytes));
+        assert!((remainder.rect.area() / bounds().area() - 1.0 / 3.0).abs() < 0.00001);
     }
 
     #[test]

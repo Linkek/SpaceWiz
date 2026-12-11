@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc, RwLock,
+    mpsc::{self, Receiver},
+};
 use std::time::{Duration, Instant};
 
 use crate::file_manager::reveal;
@@ -10,9 +14,9 @@ use crate::apps_ui::InstalledAppsUi;
 use crate::cleaner_ui::CleanerUi;
 use crate::icons::{self, Icon};
 use crate::network_locations::{NetworkLocations, same_location, validate_location};
-use crate::scanner::{NodeKind, ScanHandle, ScanOptions, ScanTree};
+use crate::scanner::{ChildSizes, NodeKind, ScanHandle, ScanOptions, ScanTree};
 use crate::treemap::{self, REMAINDER_ID};
-use crate::volumes::{self, Volume};
+use crate::volumes::{self, Capacity, Volume};
 
 const BG: Color32 = Color32::from_rgb(17, 21, 28);
 const PANEL: Color32 = Color32::from_rgb(23, 28, 37);
@@ -62,6 +66,7 @@ struct MapRegion {
 struct MapLayout {
     bounds: egui::Rect,
     tiles: Vec<treemap::Tile>,
+    regions: Vec<MapRegion>,
     previews: HashMap<usize, Vec<PreviewTile>>,
 }
 
@@ -92,22 +97,185 @@ fn map_action(entry: &Entry) -> MapAction {
     }
 }
 
+const WIDE_VIEW: usize = 4096;
+const SNAPSHOT_BATCH: usize = 1024;
+
 #[derive(Default)]
 struct View {
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
     crumbs: Vec<(usize, String)>,
     bytes: u64,
     files: u64,
+    positive: usize,
+    weight: u128,
+    path: Option<PathBuf>,
+}
+
+impl View {
+    fn header(tree: &ScanTree, id: usize) -> Self {
+        let mut crumbs = Vec::new();
+        let mut ancestor = Some(id);
+        while let Some(parent) = ancestor {
+            let node = &tree.nodes[parent];
+            crumbs.push((parent, node.name.to_string_lossy().into_owned()));
+            ancestor = node.parent;
+        }
+        crumbs.reverse();
+        Self {
+            crumbs,
+            bytes: tree.nodes[id].bytes,
+            files: tree.nodes[id].files,
+            path: Some(tree.path(id)),
+            entries: Arc::default(),
+            positive: 0,
+            weight: 0,
+        }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        if self.entries.len() > WIDE_VIEW {
+            // This also covers a completed worker result discarded by navigation.
+            let entries = std::mem::take(&mut self.entries);
+            std::thread::spawn(move || drop(entries));
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ViewProgress {
     files: u64,
-    directories: u64,
-    links: u64,
-    errors: u64,
-    mounts: u64,
+    bytes: u64,
+    children: usize,
+    kind: NodeKind,
+    reclassifications: u64,
     finished: bool,
+}
+
+impl ViewProgress {
+    fn new(tree: &ScanTree, id: usize, finished: bool) -> Self {
+        let folder = &tree.nodes[id];
+        Self {
+            files: folder.files,
+            bytes: folder.bytes,
+            children: folder.children.len(),
+            kind: folder.kind,
+            reclassifications: tree.reclassifications.get(&id).copied().unwrap_or_default(),
+            finished,
+        }
+    }
+}
+
+struct Pending<T> {
+    stop: Arc<AtomicBool>,
+    result: Receiver<T>,
+}
+
+impl<T: Send + 'static> Pending<T> {
+    fn spawn(
+        ctx: &egui::Context,
+        run: impl FnOnce(&AtomicBool) -> Option<T> + Send + 'static,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let ctx = ctx.clone();
+        let (sender, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            if let Some(value) = run(&flag)
+                && sender.send(value).is_ok()
+            {
+                ctx.request_repaint();
+            }
+        });
+        Self { stop, result }
+    }
+}
+
+impl<T> Drop for Pending<T> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct FilterRows {
+    // All entries are already sorted. An empty query needs no index array.
+    matches: Option<Vec<usize>>,
+    count: usize,
+    positive: usize,
+    weight: u128,
+}
+
+impl FilterRows {
+    fn index(&self, row: usize) -> usize {
+        self.matches.as_ref().map_or(row, |indices| indices[row])
+    }
+
+    fn search(entries: &[Entry], query: &str, stop: &AtomicBool) -> Option<Self> {
+        let mut rows = FilterRows::default();
+        let mut matches = Vec::new();
+        for (start, batch) in entries.chunks(SNAPSHOT_BATCH).enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            for (offset, entry) in batch.iter().enumerate() {
+                if crate::finder::rank(&entry.name, query).is_some() {
+                    matches.push(start * SNAPSHOT_BATCH + offset);
+                    rows.positive += usize::from(entry.bytes > 0);
+                    rows.weight += u128::from(entry.bytes);
+                }
+            }
+        }
+        rows.count = matches.len();
+        rows.matches = Some(matches);
+        Some(rows)
+    }
+}
+
+fn read_view(
+    tree: &RwLock<ScanTree>,
+    id: usize,
+    marker: ViewProgress,
+    stop: &AtomicBool,
+) -> Option<View> {
+    let mut view = View::header(&*tree.read().ok()?, id);
+    let single = id == 0 && marker.kind != NodeKind::Directory && marker.finished;
+    let length = if single { 1 } else { marker.children };
+    let mut entries = Vec::with_capacity(length);
+    let mut files = 0u64;
+    for start in (0..length).step_by(SNAPSHOT_BATCH) {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let batch = tree.read().ok()?;
+        for index in start..(start + SNAPSHOT_BATCH).min(length) {
+            let child = if single {
+                id
+            } else {
+                batch.nodes[id].children[index]
+            };
+            let node = &batch.nodes[child];
+            entries.push(Entry {
+                id: child,
+                name: node.name.to_string_lossy().into_owned(),
+                kind: node.kind,
+                bytes: node.bytes,
+                files: node.files,
+            });
+            files = files.saturating_add(node.files);
+            view.positive += usize::from(node.bytes > 0);
+            view.weight += u128::from(node.bytes);
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    sort_entries(&mut entries);
+    view.bytes = view.weight.min(u128::from(u64::MAX)) as u64;
+    view.files = files;
+    view.entries = Arc::new(entries);
+    Some(view)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -168,14 +336,48 @@ struct NetworkDriveCard {
     saved_shortcut: Option<PathBuf>,
 }
 
+enum VolumeUpdate {
+    Roots(Vec<Volume>),
+    Capacity { index: usize, capacity: Capacity },
+}
+
+fn stream_volumes(
+    volumes: Vec<Volume>,
+    mut query: impl FnMut(&Path) -> Option<Capacity>,
+    mut send: impl FnMut(VolumeUpdate) -> bool,
+) {
+    let local: Vec<_> = volumes
+        .iter()
+        .enumerate()
+        .filter(|(_, volume)| !volume.is_network && volume.capacity.is_none())
+        .map(|(index, volume)| (index, volume.path.clone()))
+        .collect();
+    // Roots are selectable before any statistics query. Subsequent messages
+    // refer to indices in this single, ordered discovery stream.
+    if !send(VolumeUpdate::Roots(volumes)) {
+        return;
+    }
+    for (index, path) in local {
+        if let Some(capacity) = query(&path)
+            && !send(VolumeUpdate::Capacity { index, capacity })
+        {
+            break;
+        }
+    }
+}
+
 pub struct SpaceWizApp {
     scan: Option<ScanHandle>,
     path_input: String,
     current: usize,
     selected: Option<usize>,
+    selected_row_hint: Option<usize>,
     view: View,
     filter: String,
-    filtered: Vec<usize>,
+    filtered: FilterRows,
+    view_job: Option<Pending<View>>,
+    filter_job: Option<Pending<FilterRows>>,
+    ctx: egui::Context,
     last_refresh: Instant,
     last_progress: Option<ViewProgress>,
     picker: Option<Receiver<Option<PathBuf>>>,
@@ -186,7 +388,7 @@ pub struct SpaceWizApp {
     map_cache: Option<MapLayout>,
     map_context_entry: Option<Entry>,
     volumes: Vec<Volume>,
-    volume_discovery: Option<Receiver<Vec<Volume>>>,
+    volume_discovery: Option<Receiver<VolumeUpdate>>,
     network_locations: NetworkLocations,
     network_drives: Vec<NetworkDriveCard>,
     network_draft: Option<NetworkLocationDraft>,
@@ -239,9 +441,13 @@ impl SpaceWizApp {
             path_input: String::new(),
             current: 0,
             selected: None,
+            selected_row_hint: None,
             view: View::default(),
             filter: String::new(),
-            filtered: Vec::new(),
+            filtered: FilterRows::default(),
+            view_job: None,
+            filter_job: None,
+            ctx: ctx.clone(),
             last_refresh: Instant::now(),
             last_progress: None,
             picker: None,
@@ -294,24 +500,13 @@ impl SpaceWizApp {
         self.volume_discovery = Some(receiver);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let mut volumes = volumes::list();
-            if sender.send(volumes.clone()).is_err() {
-                return;
-            }
-            ctx.request_repaint();
-            // Roots become selectable before any filesystem statistics query.
-            for index in 0..volumes.len() {
-                if volumes[index].is_network || volumes[index].capacity.is_some() {
-                    continue;
-                }
-                if let Some(capacity) = volumes::capacity(&volumes[index].path) {
-                    volumes[index].capacity = Some(capacity);
-                    if sender.send(volumes.clone()).is_err() {
-                        return;
-                    }
+            stream_volumes(volumes::list(), volumes::capacity, |update| {
+                let sent = sender.send(update).is_ok();
+                if sent {
                     ctx.request_repaint();
                 }
-            }
+                sent
+            });
         });
     }
 
@@ -421,9 +616,7 @@ impl SpaceWizApp {
     }
 
     fn set_scan(&mut self, path: PathBuf, scan: ScanHandle) {
-        if let Some(scan) = &self.scan {
-            scan.cancel();
-        }
+        self.retire_scan();
         self.path_input = path.to_string_lossy().into_owned();
         self.scan_path_error = None;
         self.network_draft = None;
@@ -437,11 +630,9 @@ impl SpaceWizApp {
         self.show_scan_dialog = false;
         self.selected = None;
         self.filter.clear();
-        self.view = View::default();
-        self.filtered.clear();
+        self.reset_view();
         self.message = None;
         self.map_context_entry = None;
-        self.last_progress = None;
         self.scan = Some(scan);
         self.refresh_view();
     }
@@ -462,92 +653,131 @@ impl SpaceWizApp {
         });
     }
 
+    fn retire_scan(&mut self) {
+        if let Some(scan) = self.scan.take() {
+            scan.cancel();
+            // The final handle owns every node and native filename. Release it
+            // outside the frame that opens a new scan or closes the window.
+            std::thread::spawn(move || drop(scan));
+        }
+    }
+
+    fn reset_view(&mut self) {
+        self.view_job = None;
+        self.filter_job = None;
+        self.selected_row_hint = None;
+        self.last_progress = None;
+        self.view = View::default();
+        self.filtered = FilterRows::default();
+        self.map_cache = None;
+    }
+
     fn refresh_view(&mut self) {
         let Some(scan) = &self.scan else { return };
+        let finished = scan.is_finished();
         let Ok(tree) = scan.tree.read() else { return };
-        let Some(folder) = tree.nodes.get(self.current) else {
-            return;
-        };
-        let make_entry = |id: usize| {
-            let node = &tree.nodes[id];
-            Entry {
-                id,
-                name: node.name.to_string_lossy().into_owned(),
-                kind: node.kind,
-                bytes: node.bytes,
-                files: node.files,
-            }
-        };
-        let entries = if folder.parent.is_none() && !folder.is_dir() && scan.progress().finished {
-            // A file or link can be the scan root when opened by path. It has
-            // no parent row in this tree, so give the item itself a visible row.
-            if self.view.entries.is_empty() {
-                self.show_map = false;
-                self.selected = Some(self.current);
-            }
-            vec![make_entry(self.current)]
-        } else {
-            folder.children.iter().map(|&id| make_entry(id)).collect()
-        };
-        let mut crumbs = Vec::new();
-        let mut ancestor = Some(self.current);
-        while let Some(id) = ancestor {
-            let node = &tree.nodes[id];
-            crumbs.push((id, node.name.to_string_lossy().into_owned()));
-            ancestor = node.parent;
+        let id = self.current;
+        let marker = ViewProgress::new(&tree, id, finished);
+        if marker.children > WIDE_VIEW && self.view.crumbs.is_empty() {
+            self.view = View::header(&tree, id);
         }
-        crumbs.reverse();
-        self.view = View {
-            entries,
-            crumbs,
-            bytes: folder.bytes,
-            files: folder.files,
-        };
         drop(tree);
-        sort_entries(&mut self.view.entries);
-        self.apply_filter();
+        self.last_progress = Some(marker);
         self.last_refresh = Instant::now();
+        if marker.children > WIDE_VIEW {
+            let tree = Arc::clone(&scan.tree);
+            self.view_job = Some(Pending::spawn(&self.ctx, move |stop| {
+                read_view(&tree, id, marker, stop)
+            }));
+        } else if let Some(view) = read_view(&scan.tree, id, marker, &AtomicBool::new(false)) {
+            if id == 0
+                && marker.kind != NodeKind::Directory
+                && finished
+                && self.view.entries.is_empty()
+            {
+                self.show_map = false;
+                self.selected = Some(id);
+            }
+            self.view = view;
+            self.apply_filter();
+        }
     }
 
     fn update_scan_view(&mut self, ctx: &egui::Context, workspace_changed: bool) {
         let Some(scan) = &self.scan else { return };
-        let progress = scan.progress();
-        if !progress.finished {
+        let finished = scan.is_finished();
+        if !finished {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if self.workspace != Workspace::Explorer {
             return;
         }
-        let marker = ViewProgress {
-            files: progress.files,
-            directories: progress.directories,
-            links: progress.links,
-            errors: progress.errors,
-            mounts: progress.mounts,
-            finished: progress.finished,
+        if let Some(job) = &self.view_job {
+            match job.result.try_recv() {
+                Ok(view) => {
+                    self.view_job = None;
+                    self.view = view;
+                    self.apply_filter();
+                    self.last_refresh = Instant::now();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.view_job = None;
+                    self.last_progress = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => (),
+            }
+        }
+        if let Some(job) = &self.filter_job {
+            match job.result.try_recv() {
+                Ok(rows) => {
+                    self.filtered = rows;
+                    self.filter_job = None;
+                    self.map_cache = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.filter_job = None,
+                Err(mpsc::TryRecvError::Empty) => (),
+            }
+        }
+        if self.view_job.is_some() {
+            return;
+        }
+        let tree = &self.scan.as_ref().unwrap().tree;
+        let Ok(tree) = tree.try_read() else {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
         };
+        let marker = ViewProgress::new(&tree, self.current, finished);
+        drop(tree);
         if Some(marker) != self.last_progress
             && (workspace_changed
-                || progress.finished
+                || finished
                 || self.view.entries.is_empty()
                 || self.last_refresh.elapsed() > Duration::from_millis(300))
         {
-            self.last_progress = Some(marker);
             self.refresh_view();
         }
     }
 
     fn apply_filter(&mut self) {
         self.map_cache = None;
+        self.filter_job = None;
         let query = self.filter.to_lowercase();
-        self.filtered = self
-            .view
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| query.is_empty() || entry.name.to_lowercase().contains(&query))
-            .map(|(index, _)| index)
-            .collect();
+        self.filtered = if query.is_empty() {
+            FilterRows {
+                count: self.view.entries.len(),
+                positive: self.view.positive,
+                weight: self.view.weight,
+                matches: None,
+            }
+        } else if self.view.entries.len() > WIDE_VIEW {
+            let entries = Arc::clone(&self.view.entries);
+            self.filter_job = Some(Pending::spawn(&self.ctx, move |stop| {
+                FilterRows::search(&entries, &query, stop)
+            }));
+            FilterRows::default()
+        } else {
+            FilterRows::search(&self.view.entries, &query, &AtomicBool::new(false)).unwrap()
+        };
     }
 
     fn enter(&mut self, id: usize) {
@@ -557,6 +787,7 @@ impl SpaceWizApp {
 
     fn navigate_to(&mut self, id: usize) {
         self.current = id;
+        self.reset_view();
         self.selected = None;
         self.filter.clear();
         self.map_context_entry = None;
@@ -607,9 +838,8 @@ impl SpaceWizApp {
     }
 
     fn selected_entry(&self) -> Option<(Entry, PathBuf)> {
-        let scan = self.scan.as_ref()?;
-        let tree = scan.tree.read().ok()?;
         let id = self.selected?;
+        let tree = self.scan.as_ref()?.tree.read().ok()?;
         let node = tree.nodes.get(id)?;
         Some((
             Entry {
@@ -1050,10 +1280,7 @@ impl SpaceWizApp {
             .map(|(_, name)| name.as_str())
             .unwrap_or("Storage")
             .to_owned();
-        let current_path = self
-            .scan
-            .as_ref()
-            .and_then(|scan| scan.tree.read().ok().map(|tree| tree.path(self.current)));
+        let current_path = self.view.path.clone();
         let current_kind = self
             .view
             .entries
@@ -1231,11 +1458,17 @@ impl SpaceWizApp {
     }
 
     fn build_map_layout(&self, bounds: egui::Rect) -> MapLayout {
-        let weights = self
-            .filtered
-            .iter()
-            .map(|&index| (index, self.view.entries[index].bytes));
-        let tiles = treemap::layout_iter_limited(weights, bounds.shrink(4.0), 700);
+        let weights = (0..self.filtered.positive).map(|row| {
+            let index = self.filtered.index(row);
+            (index, self.view.entries[index].bytes)
+        });
+        let tiles = treemap::layout_ranked(
+            weights,
+            self.filtered.positive,
+            self.filtered.weight,
+            bounds.shrink(4.0),
+            700,
+        );
         let mut previews = HashMap::new();
         if let Some(scan) = &self.scan
             && let Ok(tree) = scan.tree.read()
@@ -1258,14 +1491,33 @@ impl SpaceWizApp {
                 let mut left = budget;
                 collect_previews(&tree, entry.id, bounds, 3, &mut left, &mut items);
                 if !items.is_empty() {
-                    previews.insert(tile.id, items);
+                    previews.insert(entry.id, items);
                 }
                 remaining -= budget - left;
             }
         }
+        let regions = tiles
+            .iter()
+            .filter_map(|tile| {
+                let rect = tile.rect.shrink(2.0);
+                if rect.width() < 1.0 || rect.height() < 1.0 {
+                    return None;
+                }
+                let target = if tile.id == REMAINDER_ID {
+                    MapTarget::Group {
+                        bytes: tile.bytes,
+                        items: tile.items,
+                    }
+                } else {
+                    MapTarget::Entry(self.view.entries[tile.id].clone())
+                };
+                Some(MapRegion { rect, target })
+            })
+            .collect();
         MapLayout {
             bounds,
             tiles,
+            regions,
             previews,
         }
     }
@@ -1282,7 +1534,9 @@ impl SpaceWizApp {
         let layout = self.map_cache.as_ref().unwrap();
         if layout.tiles.is_empty() {
             let scanning = !self.last_progress.is_some_and(|progress| progress.finished);
-            let text = if !self.filter.is_empty() {
+            let text = if self.view_job.is_some() || self.filter_job.is_some() {
+                "Preparing folder view…"
+            } else if !self.filter.is_empty() {
                 "No matching items with a non-zero size"
             } else if scanning {
                 "Building your storage map…"
@@ -1298,52 +1552,34 @@ impl SpaceWizApp {
             );
             return;
         }
-        let mut regions = Vec::new();
-        for tile in &layout.tiles {
-            let tile_rect = tile.rect.shrink(2.0);
-            if tile_rect.width() < 1.0 || tile_rect.height() < 1.0 {
-                continue;
-            }
-            if tile.id == REMAINDER_ID {
-                paint_tile(
-                    ui,
-                    tile_rect,
-                    &format!("{} other items", tile.items),
-                    tile.bytes,
-                    SURFACE,
-                    false,
-                    false,
-                );
-                regions.push(MapRegion {
-                    rect: tile_rect,
-                    target: MapTarget::Group {
-                        bytes: tile.bytes,
-                        items: tile.items,
-                    },
-                });
-                continue;
-            }
-            let Some(entry) = self.view.entries.get(tile.id) else {
-                continue;
-            };
-            let color = entry_color(&entry.name, entry.kind);
-            let selected = self.selected == Some(entry.id);
-            paint_tile(
-                ui,
-                tile_rect,
-                &entry.name,
-                entry.bytes,
-                color,
-                selected,
-                entry.kind == NodeKind::Directory,
-            );
-            regions.push(MapRegion {
-                rect: tile_rect,
-                target: MapTarget::Entry(entry.clone()),
-            });
-            if let Some(previews) = layout.previews.get(&tile.id) {
-                for preview in previews {
-                    paint_preview(ui, preview);
+        for region in &layout.regions {
+            match &region.target {
+                MapTarget::Group { bytes, items } => {
+                    paint_tile(
+                        ui,
+                        region.rect,
+                        &format!("{items} other items"),
+                        *bytes,
+                        SURFACE,
+                        false,
+                        false,
+                    );
+                }
+                MapTarget::Entry(entry) => {
+                    paint_tile(
+                        ui,
+                        region.rect,
+                        &entry.name,
+                        entry.bytes,
+                        entry_color(&entry.name, entry.kind),
+                        self.selected == Some(entry.id),
+                        entry.kind == NodeKind::Directory,
+                    );
+                    if let Some(previews) = layout.previews.get(&entry.id) {
+                        for preview in previews {
+                            paint_preview(ui, preview);
+                        }
+                    }
                 }
             }
         }
@@ -1353,7 +1589,7 @@ impl SpaceWizApp {
         let response = ui.interact(rect, ui.id().with("storage_map"), Sense::click());
         let hit = response
             .hover_pos()
-            .and_then(|position| map_hit(&regions, position));
+            .and_then(|position| map_hit(&layout.regions, position));
         if let Some(region) = hit {
             match &region.target {
                 MapTarget::Entry(entry) => {
@@ -1445,45 +1681,47 @@ impl SpaceWizApp {
         }
     }
 
+    fn selected_row(&self) -> Option<usize> {
+        let id = self.selected?;
+        let matches = |row| self.view.entries[self.filtered.index(row)].id == id;
+        self.selected_row_hint
+            .filter(|&row| row < self.filtered.count && matches(row))
+            .or_else(|| (0..self.filtered.count).position(matches))
+    }
+
     fn file_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut keyboard_selection = None;
-        if !self.filtered.is_empty()
+        if self.filtered.count > 0
             && !ctx.egui_wants_keyboard_input()
             && !self.finder.is_open()
             && !self.show_scan_dialog
         {
-            let selected_row = || {
-                self.selected.and_then(|id| {
-                    self.filtered
-                        .iter()
-                        .position(|&index| self.view.entries[index].id == id)
-                })
-            };
             keyboard_selection = ctx.input(|input| {
                 if input.key_pressed(egui::Key::Home) {
                     Some(0)
                 } else if input.key_pressed(egui::Key::End) {
-                    Some(self.filtered.len() - 1)
+                    Some(self.filtered.count - 1)
                 } else if input.key_pressed(egui::Key::ArrowDown) {
-                    Some(selected_row().map_or(0, |row| (row + 1).min(self.filtered.len() - 1)))
+                    Some(
+                        self.selected_row()
+                            .map_or(0, |row| (row + 1).min(self.filtered.count - 1)),
+                    )
                 } else if input.key_pressed(egui::Key::ArrowUp) {
-                    Some(selected_row().unwrap_or(0).saturating_sub(1))
+                    Some(self.selected_row().unwrap_or(0).saturating_sub(1))
                 } else {
                     None
                 }
             });
             if let Some(row) = keyboard_selection {
-                self.selected = Some(self.view.entries[self.filtered[row]].id);
+                self.selected = Some(self.view.entries[self.filtered.index(row)].id);
+                self.selected_row_hint = Some(row);
             }
             if ctx.input(|input| input.key_pressed(egui::Key::Enter))
-                && let Some(id) = self.selected
-                && self
-                    .view
-                    .entries
-                    .iter()
-                    .any(|entry| entry.id == id && entry.kind == NodeKind::Directory)
+                && let Some(row) = self.selected_row()
+                && let entry = &self.view.entries[self.filtered.index(row)]
+                && entry.kind == NodeKind::Directory
             {
-                self.enter(id);
+                self.enter(entry.id);
                 return;
             }
         }
@@ -1528,10 +1766,12 @@ impl SpaceWizApp {
             );
         }
         ui.separator();
-        if self.filtered.is_empty() {
+        if self.filtered.count == 0 {
             ui.add_space(18.0);
             ui.label(
-                RichText::new(if !self.filter.is_empty() {
+                RichText::new(if self.view_job.is_some() || self.filter_job.is_some() {
+                    "Preparing folder view…"
+                } else if !self.filter.is_empty() {
                     "No items match this filter."
                 } else if self.last_progress.is_some_and(|p| p.finished) {
                     "This folder is empty."
@@ -1554,9 +1794,9 @@ impl SpaceWizApp {
                 (row as f32 * row_height - ui.available_height() * 0.5).max(0.0),
             );
         }
-        scroll.show_rows(ui, 38.0, self.filtered.len(), |ui, range| {
+        scroll.show_rows(ui, 38.0, self.filtered.count, |ui, range| {
             for row in range {
-                let entry = &self.view.entries[self.filtered[row]];
+                let entry = &self.view.entries[self.filtered.index(row)];
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
                 response.widget_info(|| {
@@ -1641,7 +1881,7 @@ impl SpaceWizApp {
                     );
                 }
                 if response.clicked() {
-                    select = Some(entry.id);
+                    select = Some((row, entry.id));
                 }
                 if response.double_clicked() && entry.kind == NodeKind::Directory {
                     enter = Some(entry.id);
@@ -1666,8 +1906,9 @@ impl SpaceWizApp {
                 });
             }
         });
-        if let Some(id) = select {
+        if let Some((row, id)) = select {
             self.selected = Some(id);
+            self.selected_row_hint = Some(row);
         }
         if let Some(id) = enter {
             self.enter(id);
@@ -1696,7 +1937,10 @@ impl eframe::App for SpaceWizApp {
         if let Some(receiver) = &self.volume_discovery {
             loop {
                 match receiver.try_recv() {
-                    Ok(volumes) => {
+                    Ok(VolumeUpdate::Capacity { index, capacity }) => {
+                        self.volumes[index].capacity = Some(capacity);
+                    }
+                    Ok(VolumeUpdate::Roots(volumes)) => {
                         self.volumes = volumes;
                         volumes_updated = true;
                     }
@@ -1859,9 +2103,7 @@ impl eframe::App for SpaceWizApp {
 
 impl Drop for SpaceWizApp {
     fn drop(&mut self) {
-        if let Some(scan) = &self.scan {
-            scan.cancel();
-        }
+        self.retire_scan();
     }
 }
 
@@ -2284,14 +2526,27 @@ fn collect_previews(
         return;
     }
 
-    let weights = tree.nodes[folder]
-        .children
-        .iter()
-        .map(|&id| (id, tree.nodes[id].bytes));
+    let small;
+    let sizes = if let Some(wide) = tree.wide_folders.get(&folder) {
+        wide
+    } else {
+        let mut sizes = ChildSizes::default();
+        for &id in &tree.nodes[folder].children {
+            sizes.increase(id, 0, tree.nodes[id].bytes);
+        }
+        small = sizes;
+        &small
+    };
     let slots = ((bounds.area() / 2600.0) as usize)
         .clamp(2, 14)
         .min(*budget);
-    let tiles = treemap::layout_iter_limited(weights, bounds, slots);
+    let tiles = treemap::layout_ranked(
+        sizes.largest.iter().copied(),
+        sizes.nonempty,
+        sizes.total,
+        bounds,
+        slots,
+    );
     // Reserve room for siblings before exploring another level.
     *budget -= tiles.len();
     for tile in tiles {
@@ -2636,6 +2891,7 @@ mod navigation_tests {
         scan.wait();
         let mut app = SpaceWizApp::new(&ctx, Some((path, scan)));
         app.view = View::default();
+        app.last_progress = None;
         let previous_refresh = app.last_refresh;
 
         for workspace in [Workspace::Cleaner, Workspace::Apps] {
@@ -2656,16 +2912,26 @@ mod navigation_tests {
     fn file_list_keeps_selection_on_idle_and_moves_it_with_navigation_keys() {
         let ctx = egui::Context::default();
         let mut app = SpaceWizApp::new(&ctx, None);
-        app.view.entries = (0..5)
-            .map(|id| Entry {
-                id,
-                name: format!("File {id}"),
-                kind: NodeKind::File,
-                bytes: 42,
-                files: 1,
-            })
-            .collect();
-        app.filtered = vec![0, 2, 4];
+        app.view.entries = Arc::new(
+            (0..5)
+                .map(|id| Entry {
+                    id,
+                    name: format!("File {id}"),
+                    kind: if id == 1 || id == 4 {
+                        NodeKind::Directory
+                    } else {
+                        NodeKind::File
+                    },
+                    bytes: 42,
+                    files: 1,
+                })
+                .collect(),
+        );
+        app.filtered = FilterRows {
+            matches: Some(vec![0, 2, 4]),
+            count: 3,
+            ..Default::default()
+        };
         app.selected = Some(2);
         let draw = |app: &mut SpaceWizApp, key: Option<egui::Key>| {
             let events = key
@@ -2700,6 +2966,97 @@ mod navigation_tests {
             draw(&mut app, key);
             assert_eq!(app.selected, Some(selected));
         }
+        app.selected = Some(1);
+        draw(&mut app, Some(egui::Key::Enter));
+        assert_eq!(
+            app.current, 0,
+            "Enter must ignore a folder hidden by the filter"
+        );
+        app.selected = Some(4);
+        draw(&mut app, Some(egui::Key::Enter));
+        assert_eq!(app.current, 4);
+    }
+
+    #[test]
+    fn wide_folder_navigation_and_filtering_discard_superseded_work() {
+        let ctx = egui::Context::default();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let scan = ScanHandle::start(path.clone(), Default::default());
+        scan.wait();
+        let count = WIDE_VIEW + 1;
+        {
+            let mut tree = scan.tree.write().unwrap();
+            tree.nodes[0].kind = NodeKind::Directory;
+            tree.nodes[0].files = count as u64;
+            tree.nodes[0].bytes = count as u64;
+            tree.nodes[0].children = vec![1];
+            tree.nodes.push(crate::scanner::Node {
+                name: "wide".into(),
+                parent: Some(0),
+                children: (2..2 + count).collect(),
+                kind: NodeKind::Directory,
+                bytes: count as u64,
+                files: count as u64,
+            });
+            tree.nodes.extend((0..count).map(|id| crate::scanner::Node {
+                name: format!("item-{id:04}").into(),
+                parent: Some(1),
+                children: Vec::new(),
+                kind: NodeKind::File,
+                bytes: 1,
+                files: 1,
+            }));
+        }
+        let mut app = SpaceWizApp::new(&ctx, Some((path, scan)));
+        app.enter(1);
+        assert!(app.view_job.is_some());
+        assert_eq!(app.view.crumbs.last().unwrap().1, "wide");
+        app.go_back();
+        assert_eq!(app.filtered.count, 1);
+        assert!(app.view_job.is_none());
+        app.go_forward();
+        let poll = |app: &mut SpaceWizApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.view_job.is_some() || app.filter_job.is_some() {
+                app.update_scan_view(&ctx, false);
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        };
+        poll(&mut app);
+        assert_eq!(
+            (app.filtered.count, app.filtered.weight),
+            (count, count as u128)
+        );
+        let initial_entries = Arc::clone(&app.view.entries);
+        // Progress in the parent folder does not invalidate this folder.
+        app.scan.as_ref().unwrap().tree.write().unwrap().nodes[0].files += 1;
+        app.update_scan_view(&ctx, false);
+        assert!(app.view_job.is_none());
+        assert!(Arc::ptr_eq(&initial_entries, &app.view.entries));
+        app.filter = "item-0".into();
+        app.apply_filter();
+        assert!(app.filter_job.is_some());
+        app.filter = format!("ITEM-{WIDE_VIEW:04}");
+        app.apply_filter();
+        poll(&mut app);
+        assert_eq!(
+            (
+                app.filtered.count,
+                app.filtered.positive,
+                app.filtered.weight
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            app.view.entries[app.filtered.index(0)].name,
+            format!("item-{WIDE_VIEW:04}")
+        );
+        app.filter = "another query".into();
+        app.apply_filter();
+        app.go_back();
+        assert!(app.filter_job.is_none());
+        assert_eq!(app.view.entries[app.filtered.index(0)].name, "wide");
     }
 
     #[test]
@@ -3016,6 +3373,43 @@ mod volume_card_tests {
             fs::remove_file(file.unwrap().path()).unwrap();
         }
         fs::remove_dir(&settings).unwrap();
+    }
+
+    #[test]
+    fn volume_discovery_sends_one_inventory_then_small_local_updates() {
+        let known = Capacity { total: 32, free: 8 };
+        let volumes = (0..1000)
+            .map(|id| Volume {
+                path: PathBuf::from(id.to_string()),
+                label: id.to_string(),
+                capacity: (id == 0).then_some(known),
+                is_network: id % 2 == 1,
+                network_path: None,
+            })
+            .collect();
+        let mut queried = Vec::new();
+        let mut updates = Vec::new();
+        stream_volumes(
+            volumes,
+            |path| {
+                queried.push(path.to_owned());
+                Some(known)
+            },
+            |update| {
+                updates.push(update);
+                true
+            },
+        );
+        assert!(matches!(&updates[0], VolumeUpdate::Roots(roots) if roots.len() == 1000));
+        assert_eq!(queried.len(), 499);
+        assert_eq!(updates.len(), 500);
+        for (i, update) in updates[1..].iter().enumerate() {
+            let expected = 2 * (i + 1);
+            assert_eq!(queried[i], PathBuf::from(expected.to_string()));
+            assert!(
+                matches!(update, VolumeUpdate::Capacity { index, capacity } if *index == expected && *capacity == known)
+            );
+        }
     }
 
     #[test]

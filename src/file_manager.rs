@@ -66,7 +66,7 @@ fn show(path: &Path, directory: bool) -> io::Result<()> {
         if !path.is_dir() {
             return Err(io::Error::other("the folder is no longer available"));
         }
-        std::process::Command::new("explorer.exe")
+        std::process::Command::new(explorer_path()?)
             .arg(path)
             .spawn()?;
         return Ok(());
@@ -99,6 +99,37 @@ fn show(path: &Path, directory: bool) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn explorer_path() -> io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    // Explorer lives directly in the system Windows directory. Resolve that
+    // location through the OS before passing it to CreateProcess.
+    let mut buffer = vec![0u16; 260];
+    loop {
+        let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) }
+            as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < buffer.len() {
+            let windows = std::path::PathBuf::from(OsString::from_wide(&buffer[..length]));
+            return Ok(windows.join("explorer.exe"));
+        }
+        buffer.resize(length + 1, 0);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn explorer_is_resolved_inside_the_system_windows_directory() {
+    let path = explorer_path().unwrap();
+    assert!(path.is_absolute());
+    assert_eq!(path.file_name().unwrap(), "explorer.exe");
 }
 
 #[cfg(target_os = "macos")]

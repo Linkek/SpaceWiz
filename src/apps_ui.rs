@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, RichText, Vec2};
 
 use crate::app::{CONTROL_HEIGHT, control_text_edit, format_bytes};
 use crate::icons::{self, Icon};
-use crate::installed::{self, ActionKind, InstalledApp, Inventory, Outcome};
+use crate::installed::{self, ActionKind, InstalledApp, Inventory, Outcome, PendingStatus};
 
 const PANEL: Color32 = Color32::from_rgb(23, 28, 37);
 const SURFACE: Color32 = Color32::from_rgb(30, 36, 47);
@@ -15,11 +15,16 @@ const MUTED: Color32 = Color32::from_rgb(142, 154, 171);
 const ACCENT: Color32 = Color32::from_rgb(111, 226, 189);
 const AMBER: Color32 = Color32::from_rgb(246, 180, 95);
 const REMOVAL_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+const MAX_CHECK_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 trait Backend: Send + Sync {
     fn inventory(&self) -> Result<Inventory, String>;
     fn uninstall(&self, app: &InstalledApp) -> Result<Outcome, String>;
-    fn removal_confirmed(&self, app: &InstalledApp) -> Result<bool, String>;
+    fn check_pending(
+        &self,
+        app: &InstalledApp,
+        operation: Option<&str>,
+    ) -> Result<PendingStatus, String>;
 }
 
 struct NativeBackend;
@@ -31,15 +36,49 @@ impl Backend for NativeBackend {
     fn uninstall(&self, app: &InstalledApp) -> Result<Outcome, String> {
         installed::uninstall(app)
     }
-    fn removal_confirmed(&self, app: &InstalledApp) -> Result<bool, String> {
-        installed::removal_confirmed(app)
+    fn check_pending(
+        &self,
+        app: &InstalledApp,
+        operation: Option<&str>,
+    ) -> Result<PendingStatus, String> {
+        installed::check_pending(app, operation)
     }
 }
 
 enum JobResult {
-    Inventory(Result<Inventory, String>),
+    Inventory(Result<(Inventory, AppIndex), String>),
     Uninstall(Result<Outcome, String>),
-    CheckRemoval(Result<bool, String>),
+    CheckRemoval(Result<PendingStatus, String>),
+}
+
+#[derive(Default)]
+struct AppIndex {
+    search_text: Vec<String>,
+    by_name: Vec<usize>,
+    by_size: Vec<usize>,
+}
+
+impl AppIndex {
+    fn new(apps: &[InstalledApp]) -> Self {
+        let names: Vec<_> = apps.iter().map(|app| app.name.to_lowercase()).collect();
+        let search_text = apps
+            .iter()
+            .map(|app| format!("{} {} {}", app.name, app.publisher, app.version).to_lowercase())
+            .collect();
+        let mut by_name: Vec<_> = (0..apps.len()).collect();
+        by_name.sort_unstable_by(|&a, &b| {
+            names[a]
+                .cmp(&names[b])
+                .then_with(|| apps[a].id.cmp(&apps[b].id))
+        });
+        let mut by_size = by_name.clone();
+        by_size.sort_by_key(|&index| std::cmp::Reverse(apps[index].size_bytes));
+        Self {
+            search_text,
+            by_name,
+            by_size,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +112,7 @@ struct AppResult {
 enum GuideStage {
     Running,
     Stopping,
+    WaitingAfterStop,
     Paused,
     Ended,
 }
@@ -84,7 +124,8 @@ struct Guide {
     stage: GuideStage,
     external_closed: bool,
     next_check: Option<Instant>,
-    check_error: Option<String>,
+    check_error: Option<(String, Duration)>,
+    operation: Option<String>,
 }
 
 impl Guide {
@@ -97,6 +138,7 @@ impl Guide {
             external_closed: false,
             next_check: None,
             check_error: None,
+            operation: None,
         }
     }
 
@@ -119,7 +161,10 @@ impl Guide {
     fn record(&mut self, outcome: Result<Outcome, String>) {
         let (kind, message) = match outcome {
             Ok(Outcome::Removed(message)) => (ResultKind::Removed, message),
-            Ok(Outcome::Launched(message)) => (ResultKind::Launched, message),
+            Ok(Outcome::Launched { message, operation }) => {
+                self.operation = operation;
+                (ResultKind::Launched, message)
+            }
             Ok(Outcome::Cancelled(message)) => (ResultKind::Cancelled, message),
             Err(message) => (ResultKind::Failed, message),
         };
@@ -134,7 +179,9 @@ impl Guide {
         self.check_error = None;
         self.results.push(AppResult { app, kind, message });
         self.next += 1;
-        self.stage = if self.stage == GuideStage::Stopping
+        self.stage = if self.stage == GuideStage::Stopping && self.external_pending() {
+            GuideStage::WaitingAfterStop
+        } else if self.stage == GuideStage::Stopping
             || (kind == ResultKind::Removed && self.next == self.apps.len())
         {
             GuideStage::Ended
@@ -143,8 +190,8 @@ impl Guide {
         } else {
             GuideStage::Paused
         };
-        self.next_check = (kind == ResultKind::Launched && self.stage == GuideStage::Paused)
-            .then(|| Instant::now() + REMOVAL_CHECK_INTERVAL);
+        self.next_check =
+            (kind == ResultKind::Launched).then(|| Instant::now() + REMOVAL_CHECK_INTERVAL);
     }
 }
 
@@ -152,6 +199,7 @@ pub struct InstalledAppsUi {
     icons: crate::app_icon_cache::AppIconCache,
     backend: Arc<dyn Backend>,
     inventory: Option<Inventory>,
+    index: AppIndex,
     loaded: bool,
     job: Option<Job>,
     error: Option<String>,
@@ -173,6 +221,7 @@ impl Default for InstalledAppsUi {
             icons: crate::app_icon_cache::AppIconCache::default(),
             backend: Arc::new(NativeBackend),
             inventory: None,
+            index: AppIndex::default(),
             loaded: false,
             job: None,
             error: None,
@@ -339,7 +388,11 @@ impl InstalledAppsUi {
         let backend = self.backend.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(JobResult::Inventory(backend.inventory()));
+            let result = backend.inventory().map(|inventory| {
+                let index = AppIndex::new(&inventory.apps);
+                (inventory, index)
+            });
+            let _ = sender.send(JobResult::Inventory(result));
             ctx.request_repaint();
         });
     }
@@ -389,7 +442,7 @@ impl InstalledAppsUi {
         };
         self.job = None;
         match result {
-            JobResult::Inventory(Ok(inventory)) => {
+            JobResult::Inventory(Ok((inventory, index))) => {
                 self.icons.reset();
                 let mut sources = BTreeSet::new();
                 let mut scopes = BTreeSet::new();
@@ -403,12 +456,17 @@ impl InstalledAppsUi {
                 }
                 self.sources = sources.into_iter().map(str::to_owned).collect();
                 self.scopes = scopes.into_iter().map(str::to_owned).collect();
-                self.selected.retain(|id| {
-                    inventory
+                if !self.selected.is_empty() {
+                    self.selected = inventory
                         .apps
                         .iter()
-                        .any(|app| &app.id == id && app.action == ActionKind::Uninstall)
-                });
+                        .filter(|app| {
+                            app.action == ActionKind::Uninstall && self.selected.contains(&app.id)
+                        })
+                        .map(|app| app.id.clone())
+                        .collect();
+                }
+                self.index = index;
                 self.inventory = Some(inventory);
                 self.filter_apps();
             }
@@ -428,31 +486,52 @@ impl InstalledAppsUi {
         }
     }
 
-    fn record_check(&mut self, result: Result<bool, String>, ctx: &egui::Context) {
+    fn record_check(&mut self, result: Result<PendingStatus, String>, ctx: &egui::Context) {
         let Some(guide) = &mut self.guide else {
             return;
         };
         let Some(last) = guide.results.last_mut() else {
             return;
         };
-        if matches!(result, Ok(true)) {
-            last.kind = ResultKind::Removed;
-            last.message = "The platform confirmed removal.".to_owned();
+        match &result {
+            Ok(PendingStatus::Removed) => {
+                last.kind = ResultKind::Removed;
+                last.message = "The platform confirmed removal.".to_owned();
+            }
+            Ok(PendingStatus::Failed(message)) => {
+                last.kind = ResultKind::Failed;
+                last.message = message.clone();
+            }
+            _ => {}
         }
         if !guide.is_active() {
             self.refresh(ctx);
             return;
         }
+        let previous_error = guide.check_error.take();
         match result {
-            Ok(true) => {
-                if guide.next < guide.apps.len() {
+            Ok(PendingStatus::Removed) => {
+                if guide.stage == GuideStage::Paused && guide.next < guide.apps.len() {
                     guide.stage = GuideStage::Running;
                 } else {
                     self.finish_uninstall(ctx);
                 }
             }
-            Ok(false) => guide.next_check = Some(Instant::now() + REMOVAL_CHECK_INTERVAL),
-            Err(error) => guide.check_error = Some(error),
+            Ok(PendingStatus::Waiting) => {
+                guide.next_check = Some(Instant::now() + REMOVAL_CHECK_INTERVAL)
+            }
+            Ok(PendingStatus::Failed(_)) => {
+                if guide.stage == GuideStage::WaitingAfterStop {
+                    self.finish_uninstall(ctx);
+                }
+            }
+            Err(error) => {
+                let retry = previous_error
+                    .map_or(REMOVAL_CHECK_INTERVAL * 2, |(_, delay)| delay * 2)
+                    .min(MAX_CHECK_RETRY_INTERVAL);
+                guide.check_error = Some((error, retry));
+                guide.next_check = Some(Instant::now() + retry);
+            }
         }
     }
 
@@ -463,16 +542,17 @@ impl InstalledAppsUi {
         let Some(guide) = &mut self.guide else {
             return;
         };
-        let Some(last) = guide
-            .results
-            .last()
-            .filter(|last| guide.stage == GuideStage::Paused && last.kind == ResultKind::Launched)
-        else {
+        let Some(last) = guide.results.last().filter(|last| {
+            matches!(
+                guide.stage,
+                GuideStage::Paused | GuideStage::WaitingAfterStop
+            ) && last.kind == ResultKind::Launched
+        }) else {
             return;
         };
         let app = last.app.clone();
+        let operation = guide.operation.clone();
         guide.next_check = None;
-        guide.check_error = None;
         let (sender, receiver) = mpsc::channel();
         self.job = Some(Job {
             receiver,
@@ -481,7 +561,9 @@ impl InstalledAppsUi {
         let backend = self.backend.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(JobResult::CheckRemoval(backend.removal_confirmed(&app)));
+            let _ = sender.send(JobResult::CheckRemoval(
+                backend.check_pending(&app, operation.as_deref()),
+            ));
             ctx.request_repaint();
         });
     }
@@ -492,36 +574,19 @@ impl InstalledAppsUi {
             return;
         };
         let query = self.query.to_lowercase();
-        self.visible = inventory
-            .apps
-            .iter()
-            .enumerate()
-            .filter(|(_, app)| {
-                self.source
-                    .as_ref()
-                    .is_none_or(|source| source == &app.source)
-                    && self.scope.as_ref().is_none_or(|scope| scope == &app.scope)
-                    && (query.is_empty()
-                        || format!("{} {} {}", app.name, app.publisher, app.version)
-                            .to_lowercase()
-                            .contains(&query))
-            })
-            .map(|(index, _)| index)
-            .collect();
-        self.visible.sort_unstable_by(|&a, &b| {
-            let a = &inventory.apps[a];
-            let b = &inventory.apps[b];
-            if self.largest_first {
-                b.size_bytes
-                    .cmp(&a.size_bytes)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            } else {
-                a.name
-                    .to_lowercase()
-                    .cmp(&b.name.to_lowercase())
-                    .then_with(|| a.id.cmp(&b.id))
-            }
-        });
+        let order = if self.largest_first {
+            &self.index.by_size
+        } else {
+            &self.index.by_name
+        };
+        self.visible.extend(order.iter().copied().filter(|&index| {
+            let app = &inventory.apps[index];
+            self.source
+                .as_ref()
+                .is_none_or(|source| source == &app.source)
+                && self.scope.as_ref().is_none_or(|scope| scope == &app.scope)
+                && (query.is_empty() || self.index.search_text[index].contains(&query))
+        }));
     }
 
     fn prepare_review(&mut self) {
@@ -891,6 +956,7 @@ impl InstalledAppsUi {
                 ui.set_width(ui.available_width());
                 let title = match guide.stage {
                     GuideStage::Paused => "Uninstall paused",
+                    GuideStage::WaitingAfterStop => "Queue stopped after the current app",
                     GuideStage::Ended => "Uninstall session results",
                     GuideStage::Running | GuideStage::Stopping => "Guided uninstall",
                 };
@@ -934,24 +1000,32 @@ impl InstalledAppsUi {
                             stop = ui.button(label).clicked();
                         }
                     }
-                    GuideStage::Paused => {
+                    GuideStage::Paused | GuideStage::WaitingAfterStop => {
+                        let has_next =
+                            guide.stage == GuideStage::Paused && guide.next < guide.apps.len();
                         if guide.external_pending() {
                             ui.colored_label(
                                 AMBER,
                                 "Removal is unconfirmed. Finish or close any open uninstaller.",
                             );
-                            if guide.next < guide.apps.len() {
+                            if has_next {
                                 ui.checkbox(
                                     &mut guide.external_closed,
                                     "I’ve finished or closed the uninstaller",
                                 );
                             }
                         }
-                        if let Some(app) = guide.apps.get(guide.next) {
-                            ui.weak(format!("Next · {}", app.name));
+                        if has_next {
+                            ui.weak(format!("Next · {}", guide.apps[guide.next].name));
                         }
-                        if let Some(message) = &guide.check_error {
+                        if let Some((message, delay)) = &guide.check_error {
                             ui.colored_label(AMBER, format!("Could not check removal. {message}"));
+                            if kind.is_none() {
+                                ui.weak(format!(
+                                    "Retrying automatically in {} seconds or less.",
+                                    delay.as_secs()
+                                ));
+                            }
                         }
                         let launched = guide
                             .results
@@ -964,7 +1038,7 @@ impl InstalledAppsUi {
                             } else if launched {
                                 check = ui.button("Check removal").clicked();
                             }
-                            if guide.next < guide.apps.len() {
+                            if has_next {
                                 advance = ui
                                     .add_enabled(
                                         kind.is_none() && guide.can_continue(),
@@ -1340,7 +1414,8 @@ mod tests {
         calls: Mutex<Vec<String>>,
         outcomes: Mutex<VecDeque<Result<Outcome, String>>>,
         checks: Mutex<Vec<String>>,
-        confirmations: Mutex<VecDeque<Result<bool, String>>>,
+        confirmations: Mutex<VecDeque<Result<PendingStatus, String>>>,
+        operations: Mutex<Vec<Option<String>>>,
         removed: Mutex<HashSet<String>>,
         inventories: AtomicUsize,
     }
@@ -1374,15 +1449,23 @@ mod tests {
             outcome
         }
 
-        fn removal_confirmed(&self, app: &InstalledApp) -> Result<bool, String> {
+        fn check_pending(
+            &self,
+            app: &InstalledApp,
+            operation: Option<&str>,
+        ) -> Result<PendingStatus, String> {
             self.checks.lock().unwrap().push(app.id.clone());
+            self.operations
+                .lock()
+                .unwrap()
+                .push(operation.map(str::to_owned));
             let result = self
                 .confirmations
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or(Ok(false));
-            if result == Ok(true) {
+                .unwrap_or(Ok(PendingStatus::Waiting));
+            if result == Ok(PendingStatus::Removed) {
                 self.removed.lock().unwrap().insert(app.id.clone());
             }
             result
@@ -1416,6 +1499,7 @@ mod tests {
             outcomes: Mutex::new(outcomes.into()),
             checks: Mutex::new(Vec::new()),
             confirmations: Mutex::new(VecDeque::new()),
+            operations: Mutex::new(Vec::new()),
             removed: Mutex::new(HashSet::new()),
             inventories: AtomicUsize::new(0),
         });
@@ -1531,13 +1615,13 @@ mod tests {
     #[test]
     fn targeted_checks_pause_until_external_removal_is_confirmed() {
         let (mut ui, backend, ctx) = fixture(vec![
-            Ok(Outcome::Launched("Vendor uninstaller opened.".to_owned())),
+            Ok(Outcome::launched("Vendor uninstaller opened.".to_owned())),
             Ok(Outcome::Removed("Removed App b.".to_owned())),
         ]);
         backend.confirmations.lock().unwrap().extend([
-            Ok(false),
+            Ok(PendingStatus::Waiting),
             Err("Registration query failed.".to_owned()),
-            Ok(true),
+            Ok(PendingStatus::Removed),
         ]);
         ui.selected.extend(["a".to_owned(), "b".to_owned()]);
         ui.prepare_review();
@@ -1560,13 +1644,17 @@ mod tests {
         wait(&mut ui, &ctx);
         let guide = ui.guide.as_ref().unwrap();
         assert_eq!(
-            guide.check_error.as_deref(),
-            Some("Registration query failed.")
+            guide
+                .check_error
+                .as_ref()
+                .map(|(message, delay)| (message.as_str(), *delay)),
+            Some(("Registration query failed.", REMOVAL_CHECK_INTERVAL * 2))
         );
-        assert!(guide.next_check.is_none());
+        assert!(guide.next_check.is_some());
         assert_eq!(*backend.calls.lock().unwrap(), ["a"]);
 
-        ui.check_removal(&ctx);
+        ui.guide.as_mut().unwrap().next_check = Some(Instant::now());
+        ui.update_hidden(&ctx);
         wait(&mut ui, &ctx);
         assert_eq!(*backend.checks.lock().unwrap(), ["a", "a", "a"]);
         assert_eq!(*backend.calls.lock().unwrap(), ["a", "b"]);
@@ -1581,9 +1669,39 @@ mod tests {
     }
 
     #[test]
+    fn repeated_check_errors_back_off_and_end_cancels_the_retry() {
+        let (mut ui, backend, ctx) = fixture(vec![Ok(Outcome::launched("Opened.".into()))]);
+        ui.selected.extend(["a".into(), "b".into()]);
+        ui.prepare_review();
+        ui.start_reviewed(&ctx);
+        wait(&mut ui, &ctx);
+        for seconds in [6, 12, 24, 48, 60, 60] {
+            backend
+                .confirmations
+                .lock()
+                .unwrap()
+                .push_back(Err("Unavailable.".into()));
+            ui.check_removal(&ctx);
+            wait(&mut ui, &ctx);
+            let guide = ui.guide.as_ref().unwrap();
+            assert_eq!(
+                guide.check_error.as_ref().unwrap().1,
+                Duration::from_secs(seconds)
+            );
+            assert!(guide.next_check.is_some());
+            assert!(!guide.can_continue());
+        }
+        ui.stop_uninstall(&ctx);
+        wait(&mut ui, &ctx);
+        assert!(ui.guide.as_ref().unwrap().next_check.is_none());
+        assert!(!ui.guide.as_ref().unwrap().is_active());
+        assert_eq!(*backend.calls.lock().unwrap(), ["a"]);
+    }
+
+    #[test]
     fn unconfirmed_external_action_can_be_acknowledged_and_continued() {
         let (mut ui, backend, ctx) = fixture(vec![
-            Ok(Outcome::Launched("Vendor uninstaller opened.".to_owned())),
+            Ok(Outcome::launched("Vendor uninstaller opened.".to_owned())),
             Ok(Outcome::Removed("Removed App b.".to_owned())),
         ]);
         ui.selected.extend(["a".to_owned(), "b".to_owned()]);
@@ -1654,11 +1772,58 @@ mod tests {
     }
 
     #[test]
+    fn stopping_after_external_launch_tracks_only_that_operation_until_it_ends() {
+        for final_status in [
+            PendingStatus::Removed,
+            PendingStatus::Failed("Provider cancelled change.".into()),
+        ] {
+            let failed = matches!(final_status, PendingStatus::Failed(_));
+            let (mut ui, backend, ctx) = fixture(vec![Ok(Outcome::Launched {
+                message: "Opened.".into(),
+                operation: Some("reviewed change".into()),
+            })]);
+            ui.selected.extend(["a".into(), "b".into()]);
+            ui.prepare_review();
+            ui.start_reviewed(&ctx);
+            ui.stop_uninstall(&ctx);
+            wait(&mut ui, &ctx);
+            let guide = ui.guide.as_ref().unwrap();
+            assert!(guide.stage == GuideStage::WaitingAfterStop);
+            assert!(!guide.can_continue());
+            assert!(guide.next_check.is_some());
+            backend
+                .confirmations
+                .lock()
+                .unwrap()
+                .push_back(Ok(final_status));
+            ui.check_removal(&ctx);
+            wait(&mut ui, &ctx);
+            assert_eq!(
+                *backend.operations.lock().unwrap(),
+                [Some("reviewed change".into())]
+            );
+            let guide = ui.guide.as_ref().unwrap();
+            assert!(!guide.is_active());
+            if failed {
+                assert_eq!(guide.results[0].kind, ResultKind::Failed);
+                assert_eq!(guide.results[0].message, "Provider cancelled change.");
+            } else {
+                assert_eq!(guide.results[0].kind, ResultKind::Removed);
+            }
+            assert_eq!(*backend.calls.lock().unwrap(), ["a"]);
+        }
+    }
+
+    #[test]
     fn ending_during_check_cannot_launch_another_app() {
-        let (mut ui, backend, ctx) = fixture(vec![Ok(Outcome::Launched(
+        let (mut ui, backend, ctx) = fixture(vec![Ok(Outcome::launched(
             "Vendor uninstaller opened.".to_owned(),
         ))]);
-        backend.confirmations.lock().unwrap().push_back(Ok(true));
+        backend
+            .confirmations
+            .lock()
+            .unwrap()
+            .push_back(Ok(PendingStatus::Removed));
         ui.selected.extend(["a".to_owned(), "b".to_owned()]);
         ui.prepare_review();
         ui.start_reviewed(&ctx);
@@ -1793,6 +1958,7 @@ mod tests {
         apps[1].name = "An application with a much longer display name".to_owned();
         apps[1].source = "Windows Store package".to_owned();
         apps[1].size_bytes = Some(9_000_000_000);
+        page.index = AppIndex::new(apps);
         page.filter_apps();
         let draw = |page: &mut InstalledAppsUi, width| {
             let _output = ctx.run_ui(
@@ -2045,6 +2211,7 @@ mod tests {
             page.inventory.as_mut().unwrap().apps = (0..30)
                 .map(|index| app(&format!("row-{index:02}"), ActionKind::Uninstall))
                 .collect();
+            page.index = AppIndex::new(&page.inventory.as_ref().unwrap().apps);
             page.filter_apps();
             let mut style = (*ctx.global_style()).clone();
             style.animation_time = 0.0;
@@ -2196,8 +2363,18 @@ mod tests {
         inventory.apps[2].source = "Alpha".to_owned();
         inventory.apps[0].scope = "System".to_owned();
         inventory.apps[1].scope.clear();
+        page.selected
+            .extend(["a".into(), "c".into(), "gone".into()]);
+        inventory.apps[0].name = "Éditor".into();
+        inventory.apps[1].name = "ÉDITOR".into();
+        inventory.apps[0].publisher = "Company".into();
+        inventory.apps[1].publisher = "Company".into();
+        inventory.apps.swap(0, 1);
         let (sender, receiver) = mpsc::channel();
-        sender.send(JobResult::Inventory(Ok(inventory))).unwrap();
+        let index = AppIndex::new(&inventory.apps);
+        sender
+            .send(JobResult::Inventory(Ok((inventory, index))))
+            .unwrap();
         page.job = Some(Job {
             receiver,
             kind: JobKind::Inventory,
@@ -2205,5 +2382,19 @@ mod tests {
         page.poll(&ctx);
         assert_eq!(page.sources, ["Alpha", "Zeta"]);
         assert_eq!(page.scopes, ["Current user", "System"]);
+        assert_eq!(page.selected, HashSet::from(["a".into()]));
+        page.query = "ÉDITOR comp".into();
+        for largest_first in [false, true] {
+            page.largest_first = largest_first;
+            page.filter_apps();
+            let apps = &page.inventory.as_ref().unwrap().apps;
+            assert_eq!(
+                page.visible
+                    .iter()
+                    .map(|&i| apps[i].id.as_str())
+                    .collect::<Vec<_>>(),
+                ["a", "b"]
+            );
+        }
     }
 }

@@ -1,4 +1,5 @@
 use super::{CacheCatalog, TargetFilter, TargetKind, UserDirs, is_real_dir, is_regular_file};
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
@@ -49,13 +50,13 @@ fn chromium(catalog: &mut CacheCatalog, data: &Path, cache: &Path, browsers: &[(
             browser,
             &ENGINE_SHADERS,
         );
-        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        catalog.visit_profile_entries(&root, |catalog, entry| {
             let profile = entry.file_name();
             let Some(name) = profile.to_str().filter(|name| chromium_profile_name(name)) else {
-                continue;
+                return;
             };
             if !is_real_dir(&entry.path()) || !is_regular_file(&entry.path().join("Preferences")) {
-                continue;
+                return;
             }
             let profile = relative.join(&profile);
             let label = format!("{browser} · {name}");
@@ -75,7 +76,7 @@ fn chromium(catalog: &mut CacheCatalog, data: &Path, cache: &Path, browsers: &[(
                 &label,
                 &PROFILE_SHADERS,
             );
-        }
+        });
     }
 }
 
@@ -97,9 +98,9 @@ fn firefox(
     let Some(root) = catalog.existing_directory(data, Path::new(data_profiles)) else {
         return;
     };
-    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+    catalog.visit_profile_entries(&root, |catalog, entry| {
         if !is_real_dir(&entry.path()) || !is_regular_file(&entry.path().join("prefs.js")) {
-            continue;
+            return;
         }
         let profile = entry.file_name();
         add_leaves(
@@ -113,7 +114,7 @@ fn firefox(
                 ("doomed", "Discarded HTTP cache"),
             ],
         );
-    }
+    });
 }
 
 fn embedded(catalog: &mut CacheCatalog, base: &Path, apps: &[(&str, &str)]) {
@@ -151,16 +152,16 @@ fn vscode_compiled_code(catalog: &mut CacheCatalog, base: &Path) {
     let Some(root) = catalog.existing_directory(base, relative) else {
         return;
     };
-    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+    catalog.visit_profile_entries(&root, |catalog, entry| {
         let name = entry.file_name();
         let Some(commit) = name
             .to_str()
             .filter(|name| name.len() == 40 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
         else {
-            continue;
+            return;
         };
         if !is_real_dir(&entry.path()) {
-            continue;
+            return;
         }
         add_leaves(
             catalog,
@@ -173,7 +174,7 @@ fn vscode_compiled_code(catalog: &mut CacheCatalog, base: &Path) {
                 ("wasm", "Compiled WebAssembly"),
             ],
         );
-    }
+    });
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -476,6 +477,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn profile_enumeration_is_bounded_even_when_entries_are_not_cache_targets() {
+        let fixture = Fixture::new();
+        fixture.dir("Browser/unrelated-1");
+        fixture.dir("Browser/unrelated-2");
+        let mut catalog = fixture.catalog();
+        catalog.inspected_profiles = super::super::MAX_PROFILE_ENTRIES - 1;
+        chromium(
+            &mut catalog,
+            &fixture.0,
+            &fixture.0,
+            &[("Browser", "Browser")],
+        );
+        assert!(catalog.discovery_limited);
+        assert!(catalog.targets.is_empty());
+        assert_eq!(
+            catalog.inspected_profiles,
+            super::super::MAX_PROFILE_ENTRIES
+        );
     }
 
     #[test]

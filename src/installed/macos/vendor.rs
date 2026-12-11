@@ -187,7 +187,7 @@ impl Uninstaller {
                 format!("Could not launch the vendor uninstaller for {name}: {error}")
             })?;
         if output.status.success() {
-            Ok(Outcome::Launched(format!(
+            Ok(Outcome::launched(format!(
                 "Opened the vendor uninstaller for {name}. Finish removal in its window."
             )))
         } else {

@@ -45,7 +45,10 @@ pub struct Inventory {
 #[derive(Debug)]
 pub enum Outcome {
     Removed(String),
-    Launched(String),
+    Launched {
+        message: String,
+        operation: Option<String>,
+    },
     Cancelled(String),
 }
 
@@ -61,6 +64,41 @@ pub fn uninstall(app: &InstalledApp) -> Result<Outcome, String> {
 }
 
 /// Check the specific installation after its external uninstaller has started.
-pub fn removal_confirmed(app: &InstalledApp) -> Result<bool, String> {
-    backend::removal_confirmed(app)
+pub fn check_pending(app: &InstalledApp, operation: Option<&str>) -> Result<PendingStatus, String> {
+    #[cfg(target_os = "linux")]
+    {
+        backend::check_pending(app, operation)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if operation.is_some() {
+            return Ok(PendingStatus::Failed(
+                "This uninstall operation belongs to a different provider.".into(),
+            ));
+        }
+        backend::removal_confirmed(app).map(|removed| {
+            if removed {
+                PendingStatus::Removed
+            } else {
+                PendingStatus::Waiting
+            }
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PendingStatus {
+    Waiting,
+    Removed,
+    Failed(String),
+}
+
+impl Outcome {
+    #[cfg(any(test, not(target_os = "linux")))]
+    pub(super) fn launched(message: String) -> Self {
+        Self::Launched {
+            message,
+            operation: None,
+        }
+    }
 }

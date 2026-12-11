@@ -100,13 +100,7 @@ impl CleanerUi {
     pub fn show(&mut self, ui: &mut egui::Ui) {
         self.poll();
         if self.targets.is_none() && self.discovery.is_none() {
-            let (sender, receiver) = mpsc::channel();
-            let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
-                let _ = sender.send(cleaner::discover_targets());
-                ctx.request_repaint();
-            });
-            self.discovery = Some(receiver);
+            self.discover(ui.ctx());
         }
         if !self.sources_open
             && self.job.is_none()
@@ -230,10 +224,14 @@ impl CleanerUi {
                 )
                 .color(MUTED),
             );
+            if ui.button("Refresh locations").clicked() {
+                self.discover(ui.ctx());
+            }
             return;
         }
         let mut changed = false;
         let mut preview_clicked = false;
+        let mut refresh_clicked = false;
         if targets.iter().any(|target| target.discovery_limited) {
             ui.colored_label(
                 AMBER,
@@ -252,6 +250,7 @@ impl CleanerUi {
                 let preview_label = if self.chosen_targets.len() == 1 { "Preview 1 location".into() } else { format!("Preview {} locations", self.chosen_targets.len()) };
                 let button = egui::Button::new(RichText::new(preview_label).color(Color32::from_rgb(17, 30, 27)).strong()).fill(TEAL).min_size(Vec2::new(158.0, CONTROL_HEIGHT));
                 preview_clicked = ui.add_enabled(!self.chosen_targets.is_empty(), button).clicked();
+                refresh_clicked = ui.button("Refresh locations").clicked();
                 #[cfg(windows)]
                 if ui.link("Windows storage settings").on_hover_text("Review Windows-managed temporary files and cleanup recommendations").clicked() {
                     let (sender, receiver) = mpsc::channel();
@@ -325,9 +324,23 @@ impl CleanerUi {
         if changed {
             self.review = None;
         }
-        if preview_clicked {
+        if refresh_clicked {
+            self.discover(ui.ctx());
+        } else if preview_clicked {
             self.start_preview(ui.ctx());
         }
+    }
+
+    fn discover(&mut self, ctx: &egui::Context) {
+        self.review = None;
+        self.error = None;
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(cleaner::discover_targets());
+            ctx.request_repaint();
+        });
+        self.discovery = Some(receiver);
     }
 
     fn start_preview(&mut self, ctx: &egui::Context) {
@@ -388,10 +401,24 @@ impl CleanerUi {
         if let Some(receiver) = &self.discovery {
             match receiver.try_recv() {
                 Ok(targets) => {
+                    let previous: HashMap<_, _> = self
+                        .targets
+                        .iter()
+                        .flatten()
+                        .enumerate()
+                        .map(|(index, target)| {
+                            (target.path.as_path(), self.chosen_targets.contains(&index))
+                        })
+                        .collect();
                     self.chosen_targets = targets
                         .iter()
                         .enumerate()
-                        .filter(|(_, target)| target.default_selected)
+                        .filter(|(_, target)| {
+                            previous
+                                .get(target.path.as_path())
+                                .copied()
+                                .unwrap_or(target.default_selected)
+                        })
                         .map(|(index, _)| index)
                         .collect();
                     self.targets = Some(targets);
@@ -1326,6 +1353,23 @@ mod tests {
             targets: Some(targets),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn refreshing_locations_preserves_opt_ins_by_path() {
+        let first = Fixture::new();
+        let second = Fixture::new();
+        let mut state = first.state();
+        let original = state.targets.as_ref().unwrap()[0].clone();
+        let mut new_cache = cleaner::fixture_target(second.0.clone());
+        new_cache.default_selected = false;
+        // Discovery can reorder its results or acquire a new handle for a
+        // browser cache that was recreated in the same location.
+        let (sender, receiver) = mpsc::channel();
+        state.discovery = Some(receiver);
+        sender.send(vec![new_cache, original]).unwrap();
+        state.poll();
+        assert_eq!(state.chosen_targets, HashSet::from([1]));
     }
 
     fn context() -> egui::Context {

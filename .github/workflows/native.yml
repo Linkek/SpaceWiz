@@ -28,9 +28,12 @@ jobs:
     name: Rust formatting
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
 
@@ -50,23 +53,28 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1-mesa-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
-      - uses: dtolnay/rust-toolchain@stable
+          sudo apt-get install -y libegl1-mesa-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
       - name: Lint
         run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
       - name: Test
         run: cargo test --locked --all-targets --target ${{ matrix.target }}
+      - name: Test standalone scanner
+        run: cargo test --locked --no-default-features --target ${{ matrix.target }}
       - name: Build release
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Smoke test release scanner
@@ -88,21 +96,49 @@ jobs:
           python_command=python3
           if [[ "$RUNNER_OS" == Windows ]]; then python_command=python; fi
           "$python_command" scripts/generate-third-party-notices.py --target "${{ matrix.target }}" --output THIRD-PARTY-NOTICES.txt
+          cp "$(rustc --print sysroot | tr -d '\r')/share/doc/rust/COPYRIGHT-library.html" .
       - name: Package Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Compress-Archive -LiteralPath 'target/${{ matrix.target }}/release/spacewiz.exe', 'target/${{ matrix.target }}/release/spacewiz-scan.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt' -DestinationPath 'dist/spacewiz-${{ matrix.target }}.zip'
+          Compress-Archive -LiteralPath 'target/${{ matrix.target }}/release/spacewiz.exe', 'target/${{ matrix.target }}/release/spacewiz-scan.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'COPYRIGHT-library.html' -DestinationPath 'dist/spacewiz-${{ matrix.target }}.zip'
       - name: Package Linux executables
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist package/share/applications package/share/icons/hicolor/scalable/apps
           cp "target/${{ matrix.target }}/release/spacewiz" "target/${{ matrix.target }}/release/spacewiz-scan" package/
-          cp LICENSE THIRD-PARTY-NOTICES.txt package/
+          cp LICENSE THIRD-PARTY-NOTICES.txt COPYRIGHT-library.html package/
           cp assets/org.spacewiz.SpaceWiz.desktop package/share/applications/
           cp assets/spacewiz.svg package/share/icons/hicolor/scalable/apps/org.spacewiz.SpaceWiz.svg
-          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C package spacewiz spacewiz-scan LICENSE THIRD-PARTY-NOTICES.txt share
+          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C package spacewiz spacewiz-scan LICENSE THIRD-PARTY-NOTICES.txt COPYRIGHT-library.html share
+      - name: Smoke test packaged Linux desktop
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y xvfb xauth xdotool libgl1-mesa-dri
+          fixture="$(mktemp -d)"
+          mkdir -p "$fixture/archive" "$fixture/scan" "$fixture/home"
+          mkdir -m 700 "$fixture/runtime"
+          printf 'SpaceWiz' > "$fixture/scan/sample.txt"
+          tar -xzf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C "$fixture/archive"
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          env -u WAYLAND_DISPLAY HOME="$fixture/home" XDG_RUNTIME_DIR="$fixture/runtime" LIBGL_ALWAYS_SOFTWARE=1 \
+            xvfb-run -a bash -se -- "$fixture" "$version" <<'SH'
+          "$1/archive/spacewiz" "$1/scan" &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
+          for ((attempt = 0; attempt < 120; attempt++)); do
+            kill -0 "$app_pid"
+            title="$(xdotool search --all --onlyvisible --pid "$app_pid" --name '^SpaceWiz ' getwindowname 2>/dev/null || true)"
+            if [[ "$title" == "SpaceWiz $2" ]]; then
+              printf 'Mapped window: %s\n' "$title"
+              exit 0
+            fi
+            sleep 0.25
+          done
+          echo "Timed out waiting for the packaged SpaceWiz $2 window." >&2
+          exit 1
+          SH
       - name: Package macOS application
         if: runner.os == 'macOS'
         run: |
@@ -121,7 +157,7 @@ jobs:
           (contents / "MacOS").mkdir(parents=True)
           (contents / "Resources").mkdir()
           shutil.copy2("assets/spacewiz.icns", contents / "Resources/SpaceWiz.icns")
-          for notice in ("LICENSE", "THIRD-PARTY-NOTICES.txt"):
+          for notice in ("LICENSE", "THIRD-PARTY-NOTICES.txt", "COPYRIGHT-library.html"):
               shutil.copy2(notice, Path("package") / notice)
               shutil.copy2(notice, contents / "Resources" / notice)
           release = Path("target/${{ matrix.target }}/release")
@@ -143,9 +179,9 @@ jobs:
           PY
           plutil -lint package/SpaceWiz.app/Contents/Info.plist
           mkdir -p dist
-          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C package SpaceWiz.app spacewiz-scan LICENSE THIRD-PARTY-NOTICES.txt
+          tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C package SpaceWiz.app spacewiz-scan LICENSE THIRD-PARTY-NOTICES.txt COPYRIGHT-library.html
       - name: Upload portable build
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spacewiz-${{ matrix.target }}
           path: dist/*

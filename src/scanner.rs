@@ -1,16 +1,23 @@
 //! Parallel, read-only filesystem discovery. Sizes are apparent bytes per pathname.
 //! Symbolic links and directory reparse points are recorded without traversal.
-//! Directory paths are revalidated before enumeration. Concurrent renames can
-//! still race path-based OS operations, so a scan is a live best-effort view.
+//! Each directory is opened relative to the selected root and enumerated by
+//! handle. File sizes and names reflect the live filesystem during discovery.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::fs::{self, DirEntry, Metadata};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, Metadata};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+#[path = "scanner/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "scanner/windows.rs"]
+mod platform;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
@@ -44,12 +51,55 @@ pub struct ScanError {
     pub message: String,
 }
 
+/// Keep large directory previews independent of the number of children.
+pub const PREVIEW_CHILDREN: usize = 14;
+const WIDE_DIRECTORY: usize = 256;
+
+#[derive(Debug, Default)]
+pub struct ChildSizes {
+    pub largest: Vec<(usize, u64)>,
+    pub nonempty: usize,
+    pub total: u128,
+}
+
+impl ChildSizes {
+    // All sizes increase monotonically during discovery, so a change can
+    // promote its child into the prefix without revisiting the omitted tail.
+    pub fn increase(&mut self, id: usize, old: u64, new: u64) {
+        if new == old {
+            return;
+        }
+        self.total += u128::from(new - old);
+        self.nonempty += usize::from(old == 0);
+        if self.largest.len() == PREVIEW_CHILDREN
+            && self
+                .largest
+                .last()
+                .is_some_and(|&(last, size)| new < size || (new == size && id > last))
+        {
+            return;
+        }
+        if old > 0
+            && let Some(index) = self.largest.iter().position(|&(child, _)| child == id)
+        {
+            self.largest.remove(index);
+        }
+        let index = self
+            .largest
+            .partition_point(|&(child, size)| size > new || (size == new && child < id));
+        self.largest.insert(index, (id, new));
+        self.largest.truncate(PREVIEW_CHILDREN);
+    }
+}
+
 #[derive(Debug)]
 pub struct ScanTree {
     pub root: PathBuf,
     pub nodes: Vec<Node>,
     /// The first 128 errors. The progress counter includes every error.
     pub errors: Vec<ScanError>,
+    pub wide_folders: HashMap<usize, ChildSizes>,
+    pub reclassifications: HashMap<usize, u64>,
 }
 
 impl ScanTree {
@@ -91,8 +141,42 @@ pub struct ScanProgress {
     pub cancelled: bool,
 }
 
+#[cfg(unix)]
+struct DirectoryAncestor {
+    device: u64,
+    inode: u64,
+    parent: Option<Arc<Self>>,
+}
+
+#[cfg(unix)]
+impl DirectoryAncestor {
+    fn contains(mut ancestor: Option<&Self>, device: u64, inode: u64) -> bool {
+        while let Some(current) = ancestor {
+            if current.device == device && current.inode == inode {
+                return true;
+            }
+            ancestor = current.parent.as_deref();
+        }
+        false
+    }
+}
+
+struct DirectoryTask {
+    id: usize,
+    path: PathBuf,
+    #[cfg(unix)]
+    ancestors: Option<Arc<DirectoryAncestor>>,
+}
+
+struct ScanRoot {
+    directory: File,
+    path: PathBuf,
+    #[cfg(unix)]
+    boundary: Option<platform::Boundary>,
+}
+
 struct Work {
-    queue: VecDeque<(usize, PathBuf)>,
+    queue: VecDeque<DirectoryTask>,
     outstanding: usize,
 }
 
@@ -111,10 +195,6 @@ struct Shared {
     errors: AtomicU64,
     bytes: AtomicU64,
     first_results_nanos: AtomicU64,
-    #[cfg(unix)]
-    stay_on_filesystem: bool,
-    #[cfg(unix)]
-    root_device: AtomicU64,
 }
 
 pub struct ScanHandle {
@@ -145,6 +225,8 @@ impl ScanHandle {
                 files: 0,
             }],
             errors: Vec::new(),
+            wide_folders: HashMap::new(),
+            reclassifications: HashMap::new(),
         }));
         let shared = Arc::new(Shared {
             tree: Arc::clone(&tree),
@@ -164,14 +246,10 @@ impl ScanHandle {
             errors: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             first_results_nanos: AtomicU64::new(0),
-            #[cfg(unix)]
-            stay_on_filesystem: options.stay_on_filesystem,
-            #[cfg(unix)]
-            root_device: AtomicU64::new(0),
         });
         let scan = Arc::clone(&shared);
-        thread::spawn(move || {
-            initialize(&scan, root);
+        let coordinator = thread::Builder::new().spawn(move || {
+            let root = initialize(&scan, root, options);
             let workers = if options.threads == 0 {
                 thread::available_parallelism()
                     .map_or(4, usize::from)
@@ -179,19 +257,33 @@ impl ScanHandle {
             } else {
                 options.threads.clamp(1, 64)
             };
-            thread::scope(|scope| {
-                for _ in 0..workers {
-                    let scan = &scan;
-                    scope.spawn(move || worker(scan));
-                }
-            });
+            if let Some(root) = root {
+                thread::scope(|scope| {
+                    for _ in 1..workers {
+                        if thread::Builder::new()
+                            .spawn_scoped(scope, || worker(&scan, &root))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    worker(&scan, &root);
+                });
+            }
             *scan.finished.lock().unwrap_or_else(|e| e.into_inner()) = Some(scan.started.elapsed());
             scan.completion.notify_all();
         });
+        if let Err(error) = coordinator {
+            let path = tree.read().unwrap_or_else(|e| e.into_inner()).root.clone();
+            record_error(&shared, path, error);
+            *shared.finished.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(shared.started.elapsed());
+        }
         Self { tree, shared }
     }
 
     pub fn cancel(&self) {
+        let _work = self.shared.work.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.cancel.store(true, Ordering::Relaxed);
         self.shared.available.notify_all();
     }
@@ -272,14 +364,9 @@ fn directory_reparse_point(_: &Metadata) -> bool {
     false
 }
 
-fn initialize(scan: &Shared, root: PathBuf) {
+fn initialize(scan: &Shared, root: PathBuf, _options: ScanOptions) -> Option<ScanRoot> {
     match fs::symlink_metadata(&root) {
         Ok(metadata) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                scan.root_device.store(metadata.dev(), Ordering::Relaxed);
-            }
             let kind = classify(&metadata);
             let bytes = if kind == NodeKind::File {
                 metadata.len()
@@ -295,9 +382,49 @@ fn initialize(scan: &Shared, root: PathBuf) {
             match kind {
                 NodeKind::Directory => {
                     scan.directories.store(1, Ordering::Relaxed);
+                    let opened = (|| {
+                        let directory = platform::open_root(&root)?;
+                        let opened = directory.metadata()?;
+                        if classify(&opened) != NodeKind::Directory {
+                            return Err(std::io::Error::other("Selected directory changed type"));
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            if (metadata.dev(), metadata.ino()) != (opened.dev(), opened.ino()) {
+                                return Err(std::io::Error::other(
+                                    "Selected directory changed identity",
+                                ));
+                            }
+                        }
+                        #[cfg(unix)]
+                        let boundary = _options
+                            .stay_on_filesystem
+                            .then(|| platform::Boundary::new(&directory))
+                            .transpose()?;
+                        Ok(ScanRoot {
+                            path: root.clone(),
+                            directory,
+                            #[cfg(unix)]
+                            boundary,
+                        })
+                    })();
+                    let opened = match opened {
+                        Ok(opened) => opened,
+                        Err(error) => {
+                            record_error(scan, root, error);
+                            return None;
+                        }
+                    };
                     let mut work = scan.work.lock().unwrap_or_else(|e| e.into_inner());
-                    work.queue.push_back((0, root));
+                    work.queue.push_back(DirectoryTask {
+                        id: 0,
+                        path: root,
+                        #[cfg(unix)]
+                        ancestors: None,
+                    });
                     work.outstanding = 1;
+                    return Some(opened);
                 }
                 NodeKind::File => {
                     scan.files.store(1, Ordering::Relaxed);
@@ -312,9 +439,10 @@ fn initialize(scan: &Shared, root: PathBuf) {
         }
         Err(error) => record_error(scan, root, error),
     }
+    None
 }
 
-fn worker(scan: &Shared) {
+fn worker(scan: &Shared, root: &ScanRoot) {
     loop {
         let task = {
             let mut work = scan.work.lock().unwrap_or_else(|e| e.into_inner());
@@ -328,7 +456,7 @@ fn worker(scan: &Shared) {
                 work = scan.available.wait(work).unwrap_or_else(|e| e.into_inner());
             }
         };
-        scan_directory(scan, task.0, &task.1);
+        scan_directory(scan, root, &task);
         let mut work = scan.work.lock().unwrap_or_else(|e| e.into_inner());
         work.outstanding -= 1;
         if work.outstanding == 0 {
@@ -343,114 +471,113 @@ struct Entry {
     bytes: u64,
 }
 
-fn scan_directory(scan: &Shared, parent: usize, path: &Path) {
-    // Recheck immediately before enumeration so a directory replaced by a link
-    // after discovery is skipped. Path-based APIs still have a rename race.
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if classify(&metadata) == NodeKind::Directory => {
-            if other_filesystem(scan, &metadata) {
-                let mut tree = scan.tree.write().unwrap_or_else(|e| e.into_inner());
-                tree.nodes[parent].kind = NodeKind::MountPoint;
-                scan.mounts.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        }
-        Ok(_) => {
-            record_error(
-                scan,
-                path.to_path_buf(),
-                std::io::Error::other("Directory changed type during scan; traversal skipped"),
-            );
+fn scan_directory(scan: &Shared, root: &ScanRoot, task: &DirectoryTask) {
+    if let Err(error) = read_directory(scan, root, task) {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error()) {
+            reclassify_directory(scan, task.id, NodeKind::MountPoint);
             return;
         }
-        Err(error) => {
-            record_error(scan, path.to_path_buf(), error);
-            return;
-        }
+        record_error(scan, task.path.clone(), error);
     }
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) => {
-            record_error(scan, path.to_path_buf(), error);
-            return;
+}
+
+fn read_directory(scan: &Shared, root: &ScanRoot, task: &DirectoryTask) -> std::io::Result<()> {
+    let directory = platform::open_task(root, task)?;
+    let metadata = directory.metadata()?;
+    let kind = classify(&metadata);
+    if kind != NodeKind::Directory {
+        reclassify_directory(
+            scan,
+            task.id,
+            if kind == NodeKind::Symlink {
+                kind
+            } else {
+                NodeKind::Unreadable
+            },
+        );
+        return Err(std::io::Error::other("Directory changed type during scan"));
+    }
+    #[cfg(unix)]
+    let ancestors = {
+        use std::os::unix::fs::MetadataExt;
+        let (device, inode) = (metadata.dev(), metadata.ino());
+        if DirectoryAncestor::contains(task.ancestors.as_deref(), device, inode)
+            || match &root.boundary {
+                Some(boundary) => boundary.excludes(&directory)?,
+                None => false,
+            }
+        {
+            reclassify_directory(scan, task.id, NodeKind::MountPoint);
+            return Ok(());
         }
+        Some(Arc::new(DirectoryAncestor {
+            device,
+            inode,
+            parent: task.ancestors.clone(),
+        }))
     };
     let mut batch = Vec::with_capacity(256);
-    for entry in entries {
-        if scan.cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                record_error(scan, path.to_path_buf(), error);
-                continue;
+    let result = platform::visit(
+        &directory,
+        #[cfg(unix)]
+        root.boundary.as_ref(),
+        |name, details| {
+            if scan.cancel.load(Ordering::Relaxed) {
+                return false;
             }
-        };
-        let (kind, bytes) = match entry_details(scan, &entry) {
-            Ok(details) => details,
-            Err(error) => {
-                record_error(scan, entry.path(), error);
+            let (kind, bytes) = details.unwrap_or_else(|error| {
+                record_error(scan, task.path.join(name), error);
                 (NodeKind::Unreadable, 0)
+            });
+            batch.push(Entry {
+                name: name.to_owned(),
+                kind,
+                bytes,
+            });
+            if batch.len() == 256 {
+                commit_batch(
+                    scan,
+                    task,
+                    #[cfg(unix)]
+                    &ancestors,
+                    &mut batch,
+                );
             }
-        };
-        batch.push(Entry {
-            name: entry.file_name(),
-            kind,
-            bytes,
-        });
-        if batch.len() == 256 {
-            commit_batch(scan, parent, path, &mut batch);
-        }
-    }
-    commit_batch(scan, parent, path, &mut batch);
-}
-
-#[cfg(unix)]
-fn other_filesystem(scan: &Shared, metadata: &Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    scan.stay_on_filesystem && metadata.dev() != scan.root_device.load(Ordering::Relaxed)
-}
-
-#[cfg(not(unix))]
-fn other_filesystem(_: &Shared, _: &Metadata) -> bool {
-    false
-}
-
-fn entry_details(scan: &Shared, entry: &DirEntry) -> std::io::Result<(NodeKind, u64)> {
-    // Unix directory entries usually contain the type. Only regular files need
-    // an extra metadata query for their length.
-    #[cfg(not(windows))]
-    {
-        let kind = entry.file_type()?;
-        if kind.is_symlink() {
-            return Ok((NodeKind::Symlink, 0));
-        }
-        if kind.is_dir() {
-            return Ok((NodeKind::Directory, 0));
-        }
-        if !kind.is_file() {
-            return Ok((NodeKind::Other, 0));
-        }
-    }
-    // DirEntry metadata never follows links. On Windows enumeration already
-    // contains this metadata, avoiding a separate handle open per file.
-    let metadata = entry.metadata()?;
-    let kind = classify(&metadata);
-    if kind == NodeKind::File && other_filesystem(scan, &metadata) {
-        return Ok((NodeKind::MountPoint, 0));
-    }
-    Ok((
-        kind,
-        if kind == NodeKind::File {
-            metadata.len()
-        } else {
-            0
+            true
         },
-    ))
+    );
+    commit_batch(
+        scan,
+        task,
+        #[cfg(unix)]
+        &ancestors,
+        &mut batch,
+    );
+    result
 }
 
-fn commit_batch(scan: &Shared, parent: usize, path: &Path, batch: &mut Vec<Entry>) {
+fn reclassify_directory(scan: &Shared, id: usize, kind: NodeKind) {
+    let mut tree = scan.tree.write().unwrap_or_else(|e| e.into_inner());
+    tree.nodes[id].kind = kind;
+    if let Some(parent) = tree.nodes[id].parent {
+        *tree.reclassifications.entry(parent).or_default() += 1;
+    }
+    scan.directories.fetch_sub(1, Ordering::Relaxed);
+    if kind == NodeKind::MountPoint {
+        scan.mounts.fetch_add(1, Ordering::Relaxed);
+    } else if kind == NodeKind::Symlink {
+        scan.links.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn commit_batch(
+    scan: &Shared,
+    task: &DirectoryTask,
+    #[cfg(unix)] ancestors: &Option<Arc<DirectoryAncestor>>,
+    batch: &mut Vec<Entry>,
+) {
+    let parent = task.id;
     if batch.is_empty() {
         return;
     }
@@ -469,7 +596,12 @@ fn commit_batch(scan: &Shared, parent: usize, path: &Path, batch: &mut Vec<Entry
             links += u64::from(entry.kind == NodeKind::Symlink);
             mounts += u64::from(entry.kind == NodeKind::MountPoint);
             if entry.kind == NodeKind::Directory {
-                directories.push((id, path.join(&entry.name)));
+                directories.push(DirectoryTask {
+                    id,
+                    path: task.path.join(&entry.name),
+                    #[cfg(unix)]
+                    ancestors: ancestors.clone(),
+                });
             }
             tree.nodes.push(Node {
                 name: entry.name,
@@ -480,12 +612,29 @@ fn commit_batch(scan: &Shared, parent: usize, path: &Path, batch: &mut Vec<Entry
                 files: u64::from(is_file),
             });
             tree.nodes[parent].children.push(id);
+            if let Some(sizes) = tree.wide_folders.get_mut(&parent) {
+                sizes.increase(id, 0, entry.bytes);
+            }
+        }
+        if tree.nodes[parent].children.len() >= WIDE_DIRECTORY
+            && !tree.wide_folders.contains_key(&parent)
+        {
+            let mut sizes = ChildSizes::default();
+            for &id in &tree.nodes[parent].children {
+                sizes.increase(id, 0, tree.nodes[id].bytes);
+            }
+            tree.wide_folders.insert(parent, sizes);
         }
         let mut ancestor = Some(parent);
         while let Some(id) = ancestor {
-            tree.nodes[id].bytes = tree.nodes[id].bytes.saturating_add(bytes);
+            let old = tree.nodes[id].bytes;
+            let new = old.saturating_add(bytes);
+            tree.nodes[id].bytes = new;
             tree.nodes[id].files = tree.nodes[id].files.saturating_add(files);
             ancestor = tree.nodes[id].parent;
+            if let Some(sizes) = ancestor.and_then(|folder| tree.wide_folders.get_mut(&folder)) {
+                sizes.increase(id, old, new);
+            }
         }
     }
     scan.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -530,10 +679,10 @@ fn record_error(scan: &Shared, path: PathBuf, error: std::io::Error) {
 mod tests {
     use super::*;
 
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(pub(super) PathBuf);
 
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "spacewiz-scan-{}-{}",
@@ -624,7 +773,35 @@ mod tests {
         assert_eq!(tree.nodes[0].bytes, 7200);
         for &id in &tree.nodes[0].children {
             assert_eq!((tree.nodes[id].bytes, tree.nodes[id].files), (900, 300));
+            let sizes = &tree.wide_folders[&id];
+            assert_eq!((sizes.nonempty, sizes.total), (300, 900));
+            assert_eq!(sizes.largest.len(), PREVIEW_CHILDREN);
+            assert!(
+                sizes
+                    .largest
+                    .iter()
+                    .all(|&(child, bytes)| bytes == 3 && tree.nodes[child].parent == Some(id))
+            );
         }
+    }
+
+    #[test]
+    fn wide_preview_tracks_growing_directories_and_exact_omitted_bytes() {
+        let mut sizes = ChildSizes::default();
+        for id in 0..1000 {
+            sizes.increase(id, 0, id as u64);
+        }
+        sizes.increase(0, 0, u64::MAX);
+        sizes.increase(1, 1, u64::MAX);
+        sizes.increase(999, 999, 3000);
+        sizes.increase(500, 500, 501);
+        assert_eq!(sizes.nonempty, 1000);
+        assert_eq!(sizes.total, 499_500 + u128::from(u64::MAX) * 2 + 2001);
+        assert_eq!(
+            &sizes.largest[..4],
+            &[(0, u64::MAX), (1, u64::MAX), (999, 3000), (998, 998)]
+        );
+        assert_eq!(sizes.largest.len(), PREVIEW_CHILDREN);
     }
 
     #[test]
@@ -662,35 +839,114 @@ mod tests {
         assert_eq!((progress.files, progress.bytes, progress.mounts), (1, 7, 0));
     }
 
+    #[test]
+    fn queued_subfolder_is_opened_from_the_selected_handle() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("selected");
+        fs::create_dir_all(path.join("sub")).unwrap();
+        fs::write(path.join("sub/original"), [0; 9]).unwrap();
+        let root = ScanRoot {
+            directory: platform::open_root(&path).unwrap(),
+            path: path.clone(),
+            #[cfg(unix)]
+            boundary: None,
+        };
+        fs::rename(&path, fixture.0.join("moved")).unwrap();
+        fs::create_dir(&path).unwrap();
+        let task = DirectoryTask {
+            id: 1,
+            path: path.join("sub"),
+            #[cfg(unix)]
+            ancestors: None,
+        };
+        let sub = platform::open_task(&root, &task).unwrap();
+        let mut names = Vec::new();
+        platform::visit(
+            &sub,
+            #[cfg(unix)]
+            None,
+            |name, details| {
+                assert_eq!(details.unwrap(), (NodeKind::File, 9));
+                names.push(name.to_owned());
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(names, [OsString::from("original")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_directory_identity_in_ancestry_stops_before_enumeration() {
+        use std::os::unix::fs::MetadataExt;
+        let fixture = Fixture::new();
+        let handle = ScanHandle::start(fixture.0.clone(), ScanOptions::default());
+        handle.wait();
+        let directory = platform::open_root(&fixture.0).unwrap();
+        let metadata = directory.metadata().unwrap();
+        let root = ScanRoot {
+            directory,
+            path: fixture.0.clone(),
+            boundary: None,
+        };
+        fs::write(fixture.0.join("unvisited"), [0; 7]).unwrap();
+        let task = DirectoryTask {
+            id: 0,
+            path: fixture.0.clone(),
+            ancestors: Some(Arc::new(DirectoryAncestor {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                parent: None,
+            })),
+        };
+        scan_directory(&handle.shared, &root, &task);
+        assert_eq!(handle.progress().mounts, 1);
+        assert_eq!(handle.progress().directories, 0);
+        assert!(handle.tree.read().unwrap().nodes[0].children.is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn foreign_device_directory_is_visible_without_enumeration() {
-        use std::os::unix::fs::MetadataExt;
         let fixture = Fixture::new();
-        let handle = ScanHandle::start(
-            fixture.0.clone(),
-            ScanOptions {
-                stay_on_filesystem: true,
-                ..ScanOptions::default()
+        let handle = ScanHandle::start(fixture.0.clone(), ScanOptions::default());
+        handle.wait();
+        let directory = platform::open_root(&fixture.0).unwrap();
+        let mut boundary = platform::Boundary::new(&directory).unwrap();
+        boundary.device ^= 1;
+        fs::write(fixture.0.join("unvisited"), [0; 7]).unwrap();
+        let mut visited = 0;
+        platform::visit(&directory, Some(&boundary), |_, details| {
+            assert_eq!(details.unwrap(), (NodeKind::MountPoint, 0));
+            visited += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(visited, 1);
+        let root = ScanRoot {
+            directory,
+            path: fixture.0.clone(),
+            boundary: Some(boundary),
+        };
+        scan_directory(
+            &handle.shared,
+            &root,
+            &DirectoryTask {
+                id: 0,
+                path: fixture.0.clone(),
+                ancestors: None,
             },
         );
-        handle.wait();
-        // Inject a different recorded root device to exercise mount exclusion
-        // without requiring privileged mount operations in the test suite.
-        let device = fs::symlink_metadata(&fixture.0).unwrap().dev();
-        handle
-            .shared
-            .root_device
-            .store(device ^ 1, Ordering::Relaxed);
-        fs::write(fixture.0.join("unvisited"), [0; 7]).unwrap();
-        let entry = fs::read_dir(&fixture.0).unwrap().next().unwrap().unwrap();
-        assert_eq!(
-            entry_details(&handle.shared, &entry).unwrap(),
-            (NodeKind::MountPoint, 0)
-        );
-        scan_directory(&handle.shared, 0, &fixture.0);
         let progress = handle.progress();
-        assert_eq!((progress.files, progress.bytes, progress.mounts), (0, 0, 1));
+        assert_eq!(
+            (
+                progress.files,
+                progress.bytes,
+                progress.mounts,
+                progress.directories
+            ),
+            (0, 0, 1, 0)
+        );
         let tree = handle.tree.read().unwrap();
         assert_eq!(tree.nodes[0].kind, NodeKind::MountPoint);
         assert!(tree.nodes[0].children.is_empty());
@@ -731,6 +987,23 @@ mod tests {
             (1, 2, 5, 0)
         );
         let root_link = ScanHandle::start(fixture.0.join("cycle"), ScanOptions::default());
+        fs::create_dir(fixture.0.join("child")).unwrap();
+        let root = ScanRoot {
+            directory: platform::open_root(&fixture.0).unwrap(),
+            path: fixture.0.clone(),
+            boundary: None,
+        };
+        assert!(
+            platform::open_task(
+                &root,
+                &DirectoryTask {
+                    id: 1,
+                    path: fixture.0.join("cycle/child"),
+                    ancestors: None,
+                }
+            )
+            .is_err()
+        );
         root_link.wait();
         assert_eq!(
             (root_link.progress().files, root_link.progress().links),
@@ -795,6 +1068,21 @@ mod tests {
                 progress.errors
             ),
             (1, 1, 5, 0)
+        );
+        fs::create_dir(fixture.0.join("child")).unwrap();
+        let root = ScanRoot {
+            directory: platform::open_root(&fixture.0).unwrap(),
+            path: fixture.0.clone(),
+        };
+        assert!(
+            platform::open_task(
+                &root,
+                &DirectoryTask {
+                    id: 1,
+                    path: junction.join("child"),
+                }
+            )
+            .is_err()
         );
         fs::remove_dir(junction).unwrap();
     }

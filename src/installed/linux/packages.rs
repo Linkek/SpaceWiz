@@ -10,6 +10,7 @@ use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 mod rpm_policy;
+mod rpm_transaction;
 
 const APPLICATIONS: &str = "/usr/share/applications";
 const PKEXEC: &str = "/usr/bin/pkexec";
@@ -21,7 +22,7 @@ const DPKG_DB: &str = "--admindir=/var/lib/dpkg";
 const DPKG_REFUSE: &str =
     "--refuse-depends,depends-version,remove-essential,remove-protected,hold,remove-reinstreq";
 const DPKG_TARGET_STATUS: &str =
-    r"${Package}:${Architecture}\t${Version}\t${db:Status-Eflag} ${db:Status-Status}\n";
+    r"${Package}:${Architecture}\t${Version}\t${Status}\n";
 const DPKG_FORMAT: &str = r"${binary:Package}\t${Package}\t${Architecture}\t${Version}\t${Status}\t${Essential}\t${Protected}\t${Installed-Size}\n";
 const RPM_HEADER: &str =
     "%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{INSTALLTIME}\t%{SIZE}\\n";
@@ -48,21 +49,6 @@ impl Manager {
             .find(|manager| manager.source() == source)
     }
 
-    fn remove_program(self) -> &'static str {
-        match self {
-            Self::Debian => DPKG,
-            Self::Rpm => RPM,
-            Self::Arch => PACMAN,
-        }
-    }
-
-    fn remove_args(self) -> &'static [&'static str] {
-        match self {
-            Self::Debian => &["--root=/", DPKG_REFUSE, "--remove", "--"],
-            Self::Rpm => &["--root", "/", "--erase", "--"],
-            Self::Arch => &["--root", "/", "--color", "never", "--remove", "--"],
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -333,7 +319,7 @@ fn debian_package(line: &str) -> Option<(&str, Package)> {
                 .parse::<u64>()
                 .ok()
                 .and_then(|kib| kib.checked_mul(1024)),
-            protection: if selection == "hold"
+            protection: if !matches!(selection, "install" | "deinstall" | "purge")
                 || state != "ok installed"
                 || essential == "yes"
                 || protected == "yes"
@@ -349,7 +335,16 @@ fn debian_package(line: &str) -> Option<(&str, Package)> {
 fn rpm_owners(paths: &Candidates<'_>, owners: &mut Owners) {
     let mut package = None;
     let mut matches = Owners::new();
+    let route = rpm_transaction::route();
     let protected = rpm_policy::protected_packages();
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+    let kernel_paths = release.as_deref().map(str::trim).filter(|s| package_version(s))
+        .map(|release| [
+            format!("/boot/vmlinuz-{release}"),
+            format!("/lib/modules/{release}"),
+            format!("/usr/lib/modules/{release}"),
+        ]);
+    let mut kernel_owners = HashSet::new();
     let format = format!("package\t{RPM_HEADER}[%{{FILENAMES}}\\n]");
     let success = read_lines(
         command(RPM).args(["--root", "/", "--query", "--all", "--queryformat", &format]),
@@ -358,6 +353,7 @@ fn rpm_owners(paths: &Candidates<'_>, owners: &mut Owners) {
                 package = rpm_package(fields).map(|mut package| {
                     let name = fields.split('\t').next().unwrap_or_default();
                     package.protection = match &protected {
+                        _ if route.is_none() || kernel_paths.is_none() => Protection::Unknown,
                         Ok(protected) if protected.contains(name) => Protection::Protected,
                         Ok(_) => Protection::Allowed,
                         Err(()) => Protection::Unknown,
@@ -366,6 +362,10 @@ fn rpm_owners(paths: &Candidates<'_>, owners: &mut Owners) {
                 });
             } else {
                 let path = Path::new(line);
+                if let Some(pkg) = &package
+                    && kernel_paths.as_ref().is_some_and(|paths| paths.iter().any(|kernel| path.starts_with(kernel))) {
+                    kernel_owners.insert(pkg.target.clone());
+                }
                 if paths.contains(path) {
                     associate(&mut matches, path, package.as_ref());
                 }
@@ -373,6 +373,14 @@ fn rpm_owners(paths: &Candidates<'_>, owners: &mut Owners) {
         },
     );
     if success {
+        for owner in matches.values_mut() {
+            owner.packages = owner.packages.drain().map(|mut package| {
+                if kernel_owners.contains(&package.target) {
+                    package.protection = Protection::Protected;
+                }
+                package
+            }).collect();
+        }
         merge_owners(owners, matches);
     }
 }
@@ -467,8 +475,7 @@ fn read_lines(command: &mut Command, mut line: impl FnMut(&str)) -> bool {
     read.is_ok() && status.is_ok_and(|status| status.success())
 }
 
-fn removal_command(manager: Manager) -> Result<(Command, bool), String> {
-    let program = manager.remove_program();
+fn removal_command(program: &str) -> Result<(Command, bool), String> {
     if !system_executable(program) {
         return Err("The system package manager is unavailable.".into());
     }
@@ -492,11 +499,19 @@ pub(super) fn uninstall(
     if manager == Manager::Rpm && !rpm_target_matches(package) {
         return Err("RPM no longer resolves the reviewed package uniquely. Refresh Apps and review it again.".into());
     }
-    let (mut command, via_polkit) = removal_command(manager)?;
+    let program = match manager {
+        Manager::Rpm => return rpm_transaction::uninstall(app, package),
+        Manager::Debian => DPKG,
+        Manager::Arch => PACMAN,
+    };
+    let (mut command, via_polkit) = removal_command(program)?;
     if manager == Manager::Debian {
-        command.arg(debian_removal_guard(package, launcher)?);
+        command.arg(debian_removal_guard(package, launcher)?)
+            .args(["--root=/", DPKG_REFUSE, "--remove", "--"]);
+    } else {
+        command.args(["--root", "/", "--color", "never", "--remove", "--"]);
     }
-    command.args(manager.remove_args()).arg(&package.target);
+    command.arg(&package.target);
     let status = if manager == Manager::Arch {
         let (status, transcript, confirmed) = run_pacman(&mut command, package)?;
         if status.success() && !confirmed {
@@ -548,10 +563,7 @@ fn debian_removal_guard(package: &Package, launcher: &Path) -> Result<String, St
         .split_once(':')
         .ok_or("Invalid Debian package.")?;
     let target = shell_quote(&package.target);
-    let expected = shell_quote(&format!(
-        "{}\t{}\tok installed",
-        package.target, package.version
-    ));
+    let expected = shell_quote(&format!("{}\t{}\t", package.target, package.version));
     let qualified_owner = shell_quote(&format!("{}: {path}", package.target));
     let plain_owner = shell_quote(&format!("{binary}: {path}"));
     let path = shell_quote(path);
@@ -559,7 +571,7 @@ fn debian_removal_guard(package: &Package, launcher: &Path) -> Result<String, St
     // The shell runs only this fixed query and comparisons. Every variable operand is quoted.
     Ok(format!(
         "--pre-invoke=current=$({DPKG_QUERY} {DPKG_DB} --show --showformat='{DPKG_TARGET_STATUS}' -- {target}) && \
-        [ \"$current\" = {expected} ] && \
+        case \"$current\" in {expected}'install ok installed'|{expected}'deinstall ok installed'|{expected}'purge ok installed') true ;; *) false ;; esac && \
         owner=$({DPKG_QUERY} {DPKG_DB} --search -- {path}) && \
         {{ [ \"$owner\" = {qualified_owner} ] || [ \"$owner\" = {plain_owner} ]; }} || \
         {{ printf '%s\\n' 'The Debian package changed. Refresh Apps and review it again.' >&2; exit 1; }}"
@@ -634,6 +646,21 @@ fn run_pacman(
     command: &mut Command,
     package: &Package,
 ) -> Result<(ExitStatus, String, bool), String> {
+    run_interactive(command, b"n\n", |output| {
+        if output.contains("[y/N] ") {
+            // In particular, never accept the separate HoldPkg prompt.
+            Some(false)
+        } else {
+            output.contains(PACMAN_REMOVE_PROMPT).then(|| pacman_plan_matches(output, package))
+        }
+    })
+}
+
+fn run_interactive(
+    command: &mut Command,
+    decline: &[u8],
+    confirm: impl Fn(&str) -> Option<bool>,
+) -> Result<(ExitStatus, String, bool), String> {
     let (mut reader, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
     let stderr = writer.try_clone().map_err(|error| error.to_string())?;
     let mut child = command
@@ -641,7 +668,7 @@ fn run_pacman(
         .stdout(Stdio::from(OwnedFd::from(writer)))
         .stderr(Stdio::from(OwnedFd::from(stderr)))
         .spawn()
-        .map_err(|error| format!("Could not start Pacman: {error}"))?;
+        .map_err(|error| format!("Could not start the package manager: {error}"))?;
     // Drop the Command's copies of the output pipes so EOF follows the child's exit.
     command.stdout(Stdio::null()).stderr(Stdio::null());
     let mut input = child.stdin.take();
@@ -654,7 +681,7 @@ fn run_pacman(
             Ok(count) => count,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                reject_pacman_plan(&mut input);
+                reject_plan(&mut input, decline);
                 let _ = reader.set_read_timeout(None);
                 continue;
             }
@@ -663,20 +690,16 @@ fn run_pacman(
         if transcript.len() < 64 * 1024 {
             transcript.extend_from_slice(&buffer[..count]);
         } else {
-            reject_pacman_plan(&mut input);
+            reject_plan(&mut input, decline);
         }
-        if input.is_some() {
-            let output = String::from_utf8_lossy(&transcript);
-            if output.contains(PACMAN_REMOVE_PROMPT) {
-                if pacman_plan_matches(&output, package)
-                    && let Some(mut input) = input.take()
-                {
-                    confirmed = input.write_all(b"y\n").is_ok();
-                }
-                reject_pacman_plan(&mut input);
-            } else if output.contains("[y/N] ") {
-                // In particular, never accept the separate HoldPkg prompt.
-                reject_pacman_plan(&mut input);
+        if input.is_some()
+            && let Some(accept) = confirm(&String::from_utf8_lossy(&transcript))
+            && let Some(mut reply) = input.take()
+        {
+            if accept {
+                confirmed = reply.write_all(b"y\n").is_ok();
+            } else {
+                let _ = reply.write_all(decline);
             }
         }
         let timeout = input.as_ref().map(|_| Duration::from_secs(30));
@@ -686,7 +709,7 @@ fn run_pacman(
     drop(reader);
     let status = child
         .wait()
-        .map_err(|error| format!("Could not wait for Pacman: {error}"))?;
+        .map_err(|error| format!("Could not wait for the package manager: {error}"))?;
     Ok((
         status,
         String::from_utf8_lossy(&transcript).into_owned(),
@@ -694,9 +717,9 @@ fn run_pacman(
     ))
 }
 
-fn reject_pacman_plan(input: &mut Option<ChildStdin>) {
+fn reject_plan(input: &mut Option<ChildStdin>, decline: &[u8]) {
     if let Some(mut input) = input.take() {
-        let _ = input.write_all(b"n\n");
+        let _ = input.write_all(decline);
     }
 }
 
@@ -801,11 +824,6 @@ mod tests {
         assert_eq!(package.target, "photo-viewer-2:1.4-2.fc41.x86_64");
         assert_eq!(package.version, "2:1.4-2.fc41");
         assert_eq!(package.install_time, Some(1_708_014_632));
-        assert_eq!(Manager::Rpm.remove_args(), ["--root", "/", "--erase", "--"]);
-        assert_eq!(
-            Manager::Debian.remove_args(),
-            ["--root=/", DPKG_REFUSE, "--remove", "--"]
-        );
         for name in [
             "--nodeps",
             "photo*",

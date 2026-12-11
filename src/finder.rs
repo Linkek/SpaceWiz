@@ -25,7 +25,7 @@ struct Matches {
 
 // Keep the best matches without sorting a disk-sized result list. ASCII names
 // take the allocation-free path; native Unicode names use Unicode lowercasing.
-fn rank(name: &str, query: &str) -> Option<usize> {
+pub(crate) fn rank(name: &str, query: &str) -> Option<usize> {
     if name.is_ascii() && query.is_ascii() {
         let name = name.as_bytes();
         let query = query.as_bytes();
@@ -366,6 +366,8 @@ mod tests {
             root: "root".into(),
             nodes,
             errors: Vec::new(),
+            wide_folders: Default::default(),
+            reclassifications: Default::default(),
         });
         let hits = search(&tree, "match", &AtomicBool::new(false)).unwrap();
         assert_eq!(hits.rows[0].id, last);

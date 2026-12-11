@@ -1,6 +1,6 @@
 [package]
 name = "spacewiz"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 default-run = "spacewiz"
 description = "A native disk-space explorer with a live interactive treemap"
@@ -11,9 +11,21 @@ homepage = "https://linkek.github.io/SpaceWiz/"
 [features]
 default = ["desktop"]
 desktop = [
-    "dep:eframe", "dep:rfd", "dep:libc", "dep:windows", "dep:windows-sys", "dep:winresource",
-    "dep:serde_json", "dep:image", "dep:resvg",
+    "dep:eframe", "dep:rfd", "dep:libc", "dep:windows", "dep:winresource",
+    "dep:serde_json", "dep:image", "dep:resvg", "dep:roxmltree",
     "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-core-graphics",
+    "windows-sys/Win32_Globalization",
+    "windows-sys/Win32_Graphics_Gdi",
+    "windows-sys/Win32_Security_Authorization",
+    "windows-sys/Win32_System_ApplicationInstallationAndServicing",
+    "windows-sys/Win32_System_Com",
+    "windows-sys/Win32_System_Environment",
+    "windows-sys/Win32_System_Registry",
+    "windows-sys/Win32_System_SystemInformation",
+    "windows-sys/Win32_System_Threading",
+    "windows-sys/Win32_System_WindowsProgramming",
+    "windows-sys/Win32_UI_Shell_Common",
+    "windows-sys/Win32_UI_WindowsAndMessaging",
 ]
 
 [[bin]]
@@ -26,12 +38,14 @@ eframe = { version = "0.34.3", optional = true, default-features = false, featur
 rfd = { version = "0.17.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 libc = { version = "0.2", optional = true }
 serde_json = { version = "1", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 resvg = { version = "0.47", default-features = false, optional = true }
+roxmltree = { version = "0.21", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6.5", optional = true }
@@ -54,22 +68,13 @@ windows = { version = "0.62", optional = true, features = [
     "Storage_Streams",
     "Win32_System_WinRT",
 ] }
-windows-sys = { version = "0.61", optional = true, features = [
+windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_Foundation",
-    "Win32_Globalization",
-    "Win32_Graphics_Gdi",
     "Win32_Security",
-    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
-    "Win32_System_ApplicationInstallationAndServicing",
-    "Win32_System_Com",
-    "Win32_System_Environment",
-    "Win32_System_Registry",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_System_WindowsProgramming",
-    "Win32_UI_Shell_Common",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]

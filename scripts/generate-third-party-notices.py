@@ -164,8 +164,7 @@ def rust_standard_library_notice():
         "  Copyright The Rust Project Developers and contributors.",
         "  Apache-2.0 OR MIT, with exceptions described by the Rust Project.",
         f"  Source notice: https://github.com/rust-lang/rust/blob/{ref}/COPYRIGHT",
-        "  For detailed attributions, see share/doc/rust/COPYRIGHT-library.html",
-        "  in the corresponding official Rust toolchain release.",
+        "  Detailed attributions: COPYRIGHT-library.html, packaged from the build toolchain.",
     ]
     if re.fullmatch(r"\d+\.\d+\.\d+", release):
         notice.append(f"  Release manifest: https://static.rust-lang.org/dist/channel-rust-{release}.toml")

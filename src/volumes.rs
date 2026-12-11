@@ -492,22 +492,27 @@ fn macos_mount(
 fn cached_macos_mounts() -> Vec<Volume> {
     use std::ffi::{CStr, OsString};
     use std::os::unix::ffi::OsStringExt;
-    use std::sync::Mutex;
 
-    // getmntinfo uses shared storage, so copy its records while holding the lock.
-    static MOUNTS: Mutex<()> = Mutex::new(());
-    let _guard = MOUNTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut mounts = std::ptr::null_mut();
-    // SAFETY: mounts receives the library-owned array. MNT_NOWAIT requests cached
-    // statistics and does not refresh potentially slow or disconnected volumes.
-    let count = unsafe { libc::getmntinfo(&mut mounts, libc::MNT_NOWAIT) };
-    if count <= 0 || mounts.is_null() {
+    // getfsstat writes into caller-owned storage. Other libraries can read the
+    // mount table concurrently without invalidating the records we iterate.
+    // MNT_NOWAIT requests cached statistics, including for disconnected mounts.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
         return Vec::new();
     }
-    // SAFETY: getmntinfo returned count initialized records, valid until its next call.
-    unsafe { std::slice::from_raw_parts(mounts, count as usize) }
+    let capacity = count as usize + 8;
+    let Ok(bytes) = i32::try_from(capacity * size_of::<libc::statfs>()) else {
+        return Vec::new();
+    };
+    let mut mounts: Vec<libc::statfs> = Vec::with_capacity(capacity);
+    // SAFETY: bytes is the allocated capacity in bytes. Only initialized
+    // entries returned by this call are made visible through the vector.
+    let read = unsafe { libc::getfsstat(mounts.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    if read < 0 || read as usize > capacity {
+        return Vec::new();
+    }
+    unsafe { mounts.set_len(read as usize) };
+    mounts
         .iter()
         .filter_map(|mount| {
             // SAFETY: each cached record provides NUL-terminated mount path and type fields.

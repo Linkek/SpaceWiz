@@ -1,4 +1,4 @@
-use super::{ActionKind, InstalledApp, Inventory, Outcome};
+use super::{ActionKind, InstalledApp, Inventory, Outcome, PendingStatus};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::env;
@@ -88,13 +88,66 @@ pub(super) fn uninstall(app: &InstalledApp) -> Result<Outcome, String> {
     }
 }
 
-pub(super) fn removal_confirmed(app: &InstalledApp) -> Result<bool, String> {
+pub(super) fn check_pending(
+    app: &InstalledApp,
+    operation: Option<&str>,
+) -> Result<PendingStatus, String> {
     if app.source != SOURCE_SNAP || app.action != ActionKind::Uninstall {
         return Err("This app has no pending Linux removal to check.".into());
     }
     let package = snap_package(app)?;
-    let response = snap_request(&format!("/v2/snaps/{package}"), false)?;
-    snap_removed(package, &response)
+    let change = operation
+        .filter(|id| valid_change_id(id))
+        .ok_or("The Snap removal has no valid change ID.")?;
+    check_snap_change(package, change, |path| snap_request(path, false))
+}
+
+fn valid_change_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn check_snap_change(
+    package: &str,
+    id: &str,
+    mut request: impl FnMut(&str) -> Result<Value, String>,
+) -> Result<PendingStatus, String> {
+    let response = request(&format!("/v2/changes/{id}"))?;
+    let change = &response["result"];
+    if response["type"] != "sync" || response["status-code"] != 200 {
+        if response["type"] == "error" && response["status-code"] == 404 {
+            return if snap_removed(package, &request(&format!("/v2/snaps/{package}"))?)? {
+                Ok(PendingStatus::Removed)
+            } else {
+                Ok(PendingStatus::Failed(format!(
+                    "Snap no longer has change {id} and {package} is still installed."
+                )))
+            };
+        }
+        return Err(nonempty(&change["message"]).unwrap_or("Snap could not report the change.").into());
+    }
+    if change["id"] != id || change["kind"] != "remove-snap"
+        || change["data"].get("snap-names").is_some_and(|names| {
+            !names.as_array().is_some_and(|names| names.len() == 1 && names[0] == package)
+        })
+    {
+        return Err("Snap returned a different change than the requested removal.".into());
+    }
+    match (change["ready"].as_bool(), change["status"].as_str()) {
+        (Some(false), Some(_)) => Ok(PendingStatus::Waiting),
+        (Some(true), Some("Done")) => {
+            if snap_removed(package, &request(&format!("/v2/snaps/{package}"))?)? {
+                Ok(PendingStatus::Removed)
+            } else {
+                Ok(PendingStatus::Failed(format!(
+                    "Snap completed change {id}, but {package} is still installed."
+                )))
+            }
+        }
+        (Some(true), Some(_)) => Ok(PendingStatus::Failed(
+            nonempty(&change["err"]).unwrap_or("Snap could not finish removal.").into(),
+        )),
+        _ => Err("Snap returned an incomplete change status.".into()),
+    }
 }
 
 fn flatpak_apps() -> Result<Vec<InstalledApp>, String> {
@@ -409,31 +462,21 @@ fn uninstall_snap(app: &InstalledApp) -> Result<Outcome, String> {
     }
     let change = response["change"]
         .as_str()
-        .filter(|id| {
-            !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit())
-        })
+        .filter(|id| valid_change_id(id))
         .ok_or("Snap accepted removal but did not return a change ID.")?;
     let end = Instant::now() + Duration::from_secs(180);
     while Instant::now() < end {
-        let status = snap_request(&format!("/v2/changes/{change}"), false);
-        if let Ok(response) = status {
-            let change = &response["result"];
-            if change["ready"].as_bool() == Some(true) {
-                return if change["status"].as_str() == Some("Done") {
-                    Ok(Outcome::Removed(format!("Snap uninstalled {}.", app.name)))
-                } else {
-                    Err(nonempty(&change["err"])
-                        .unwrap_or("Snap could not finish removal.")
-                        .into())
-                };
-            }
+        match check_snap_change(package, change, |path| snap_request(path, false)) {
+            Ok(PendingStatus::Removed) => return Ok(Outcome::Removed(format!("Snap uninstalled {}.", app.name))),
+            Ok(PendingStatus::Failed(error)) => return Err(error),
+            Ok(PendingStatus::Waiting) | Err(_) => {}
         }
         thread::sleep(Duration::from_secs(1));
     }
-    Ok(Outcome::Launched(format!(
-        "Snap is processing removal of {} (change {change}).",
-        app.name
-    )))
+    Ok(Outcome::Launched {
+        message: format!("Snap is processing removal of {} (change {change}).", app.name),
+        operation: Some(change.into()),
+    })
 }
 
 fn snap_package(app: &InstalledApp) -> Result<&str, String> {
@@ -650,6 +693,43 @@ fn command_error(context: &str, output: &Output) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn snap_pending_verifies_the_change_and_then_the_exact_package() {
+        let change = json!({"type":"sync","status-code":200,"result":{
+            "id":"53", "kind":"remove-snap", "data":{"snap-names":["photos"]},
+            "ready":false, "status":"Doing"
+        }});
+        let check = |change: &Value, installed: bool| {
+            check_snap_change("photos", "53", |path| match path {
+                "/v2/changes/53" => Ok(change.clone()),
+                "/v2/snaps/photos" if installed => Ok(json!({
+                    "type":"sync", "status-code":200, "result":{"name":"photos","revision":"22"}
+                })),
+                "/v2/snaps/photos" => Ok(json!({
+                    "type":"error","status-code":404,"result":{"kind":"snap-not-found","value":"photos"}
+                })),
+                _ => panic!("Unexpected Snap request {path}"),
+            })
+        };
+        assert!(matches!(check(&change, false), Ok(PendingStatus::Waiting)));
+        let mut done = change.clone();
+        done["result"]["ready"] = json!(true);
+        done["result"]["status"] = json!("Done");
+        assert!(matches!(check(&done, false), Ok(PendingStatus::Removed)));
+        assert!(matches!(check(&done, true), Ok(PendingStatus::Failed(_))));
+        done["result"]["id"] = json!("54");
+        assert!(check(&done, false).is_err());
+        let mut error = change;
+        error["result"]["ready"] = json!(true);
+        error["result"]["status"] = json!("Error");
+        error["result"]["err"] = json!("snapshot failed");
+        assert!(matches!(check(&error, true), Ok(PendingStatus::Failed(message)) if message == "snapshot failed"));
+        let expired = json!({"type":"error", "status-code":404});
+        assert!(matches!(check(&expired, false), Ok(PendingStatus::Removed)));
+        assert!(matches!(check(&expired, true), Ok(PendingStatus::Failed(_))));
+        assert!(check_snap_change("photos", "53", |_| Err("socket closed".into())).is_err());
+    }
 
     #[test]
     fn snap_removal_requires_an_exact_not_found_response() {

@@ -19,7 +19,7 @@
 
 ## Download
 
-SpaceWiz **0.3.2** includes the desktop app and the [terminal scanner](#terminal-scanner) in every archive. Pick yours or browse the [latest release](https://github.com/Linkek/SpaceWiz/releases/latest) for release notes.
+SpaceWiz **0.3.3** includes the desktop app and the [terminal scanner](#terminal-scanner) in every archive. Pick yours or browse the [latest release](https://github.com/Linkek/SpaceWiz/releases/latest) for release notes.
 
 | Your computer | Download | After extracting |
 | --- | --- | --- |
@@ -32,7 +32,7 @@ SpaceWiz **0.3.2** includes the desktop app and the [terminal scanner](#terminal
 <summary>Platform requirements and Linux app menu setup</summary>
 
 - **Windows.** Vertical mouse wheel scrolling follows the Windows mouse setting. If the app reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/#latest-supported-redistributable-version).
-- **Linux.** The archive is built on Ubuntu 24.04 and uses OpenGL/EGL on Wayland or X11. If the file picker is unavailable, enter a location in **New scan**. Older distributions may need a [build from source](#build-from-source).
+- **Linux.** The archive is built on Ubuntu 24.04 and uses OpenGL/EGL on Wayland or X11. If X11 startup reports a missing `libxkbcommon-x11.so`, run `sudo apt install libxkbcommon-x11-0` on Ubuntu or Debian. If the file picker is unavailable, enter a location in **New scan**. Older distributions may need a [build from source](#build-from-source).
 - **macOS.** The bundles are unsigned and unnotarized. For a Gatekeeper prompt, see [Apple’s instructions for opening an app from an unidentified developer](https://support.apple.com/en-us/102445).
 
 To add SpaceWiz to the Linux desktop app menu, run these commands from the extracted archive with `~/.local/bin` on your desktop session’s `PATH`.
@@ -81,7 +81,7 @@ Explorer reads directory entries and file metadata without opening file contents
 
 Cleaner checks recognized temporary and cache locations for nonempty regular files at least seven days old. It skips links and hard-linked files, keeps directories, and rechecks file identity before removal. On Linux and macOS, a changed file that requires recovery stops cleanup and shows its preserved path. Logical bytes can differ from the space recovered.
 
-Open **Preview details** or **Partial preview** to see access issues, cancellation, or limits. For system files on Windows, **Windows storage settings** opens the platform’s own cleanup recommendations. [Microsoft’s guide to freeing drive space](https://support.microsoft.com/en-us/windows/experience/storage-filemanagement/free-up-drive-space-in-windows)
+Open **Preview details** or **Partial preview** to see access issues, cancellation, or limits. On Linux and macOS, the details also show preserved items found after an interrupted cleanup. Choose **Refresh locations** if an app has recreated or moved its cache. For system files on Windows, **Windows storage settings** opens the platform’s own cleanup recommendations. [Microsoft’s guide to freeing drive space](https://support.microsoft.com/en-us/windows/experience/storage-filemanagement/free-up-drive-space-in-windows)
 
 | Sources | Examples and details |
 | --- | --- |
@@ -159,4 +159,4 @@ cargo test --locked --all-targets
 
 ## License
 
-The [SpaceWiz License 1.0](LICENSE) allows personal and business use, modification, and redistribution. Copies, forks, and repackaged downloads must be distributed free of charge with the original notices and the same terms. Independent, optional paid support is allowed. Third-party components retain their own licenses. Release archives include `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
+The [SpaceWiz License 1.0](LICENSE) allows personal and business use, modification, and redistribution. Copies, forks, and repackaged downloads must be distributed free of charge with the original notices and the same terms. Independent, optional paid support is allowed. Third-party components retain their own licenses. Release archives include `LICENSE`, `THIRD-PARTY-NOTICES.txt`, and the Rust standard library's `COPYRIGHT-library.html`.

@@ -1,12 +1,11 @@
 use super::{
     MSIINSTALLCONTEXT_MACHINE, MSIINSTALLCONTEXT_USERMANAGED, MSIINSTALLCONTEXT_USERUNMANAGED,
-    MsiGetProductInfoExW, RuntimeApartment, Scope, fixed_drive, normalized_local,
-    uninstaller_filename, valid_product_code, wide,
+    MsiGetProductInfoExW, RuntimeApartment, Scope, normalized_local, uninstaller_filename,
+    valid_product_code, wide,
 };
 use eframe::egui::ColorImage;
 use std::fs;
-use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows::ApplicationModel::AppInfo;
 use windows::Foundation::Size;
@@ -22,7 +21,6 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GdiFlush, SelectObject,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
     INSTALLPROPERTY_INSTALLLOCATION, INSTALLPROPERTY_PRODUCTICON,
 };
@@ -112,7 +110,7 @@ pub(crate) fn load_icon(source: &IconSource) -> Option<ColorImage> {
                     installation_icon(&location, name)
                 })
                 .or_else(|| {
-                    let path = local_path(Path::new(uninstall_executable.as_deref()?))?;
+                    let path = normalized_local(Path::new(uninstall_executable.as_deref()?))?;
                     let parent = path.parent()?;
                     if uninstaller_filename(&path)
                         || path.file_name()?.eq_ignore_ascii_case("Update.exe")
@@ -213,25 +211,9 @@ fn expanded(value: &str) -> Option<String> {
     String::from_utf16(&buffer[..used as usize - 1]).ok()
 }
 
-fn local_path(path: &Path) -> Option<PathBuf> {
-    if !fixed_drive(path) {
-        return None;
-    }
-    // Check ancestors from the drive toward the file before following any junction.
-    let ancestors: Vec<_> = path.ancestors().collect();
-    for ancestor in ancestors.into_iter().rev() {
-        if fs::symlink_metadata(ancestor).ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT
-            != 0
-        {
-            return None;
-        }
-    }
-    normalized_local(path)
-}
-
 fn load_resource(value: &str, index: i32) -> Option<ColorImage> {
     let path = expanded(value)?;
-    let path = local_path(Path::new(&path))?;
+    let path = normalized_local(Path::new(&path))?;
     if !path.is_file() {
         return None;
     }
@@ -313,7 +295,7 @@ fn executable_score(path: &Path, app: &str, primary: &str) -> Option<u8> {
 
 fn installation_icon(location: &str, app: &str) -> Option<ColorImage> {
     let location = expanded(location.trim().trim_matches('"'))?;
-    let directory = local_path(Path::new(&location))?;
+    let directory = normalized_local(Path::new(&location))?;
     // Installation locations that are drive roots do not identify an app.
     directory.parent()?;
     let stem = compact(app);
@@ -330,7 +312,7 @@ fn installation_icon(location: &str, app: &str) -> Option<ColorImage> {
         if !matches!(name.as_str(), "bin" | "current") && !name.starts_with("app-") {
             continue;
         }
-        if let Some(folder) = local_path(&path)
+        if let Some(folder) = normalized_local(&path)
             && let Ok(children) = fs::read_dir(folder)
         {
             for child in children.take(128).flatten() {
@@ -348,7 +330,7 @@ fn installation_icon(location: &str, app: &str) -> Option<ColorImage> {
         if score == 0 && !unique {
             return None;
         }
-        extract_icon(&local_path(&path)?, 0)
+        extract_icon(&normalized_local(&path)?, 0)
     })
 }
 
@@ -586,7 +568,7 @@ mod tests {
             r"C:app.exe",
             r"C:\App\..\app.exe",
         ] {
-            assert!(local_path(Path::new(value)).is_none());
+            assert!(normalized_local(Path::new(value)).is_none());
         }
         let (path, index) = display_resource(r"%SystemRoot%\System32\shell32.dll,3").unwrap();
         let icon =

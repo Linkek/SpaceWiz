@@ -41,3 +41,13 @@ Use Fleet to coordinate continuing work on SpaceWiz. Version 0.3.1 covers instal
 - [x] F22 macOS uninstall routing. Verified vendor helpers, uniquely owned single-app Homebrew casks and standalone Trash each have an explicit action. Updated the platform guide. Apple Silicon strict Clippy and Intel test compilation passed. The native run is part of F24.
 - [x] F23 Installed apps review and queue. Fifteen Windows UI tests passed with a mock backend, covering batch authorization, hidden workspace progress, Stop, cancellation and targeted confirmation. The queue checks pending external removals every three seconds, including while another SpaceWiz view is open.
 - [x] F24 Release [SpaceWiz 0.3.2](https://github.com/Linkek/SpaceWiz/releases/tag/v0.3.2). All four [native jobs](https://github.com/Linkek/SpaceWiz/actions/runs/48755410022) passed lint, tests and release packaging. The final Windows source passed a disposable process and registry test. The [updated site](https://linkek.github.io/SpaceWiz/) passed 22 headless browser checks. All four public downloads matched the checksum manifest when fetched signed out.
+
+## Final release audit
+
+- [x] F25 Security and data integrity. The independent review covered filesystem boundaries, native launch and removal, locked dependencies, workflow provenance and public assets. Findings were handed to the Astra High owners for repair and verification in F28.
+- [ ] F26 Performance and responsiveness. Reviewer audit_perf, Sol high. Analyze scanning, maps, queues, icon processing, and large-list behavior with representative measurements.
+- [x] F27 Structure and correctness. The independent review found queue, keyboard navigation, mount accounting and release-tag consistency issues. Synthetic scanner tests and 0.3.2 archive inspection confirmed the baseline. F28 owns fixes and F29 owns the tag/source consistency check.
+- [ ] F28 Independent full audit, repairs and regression tests. Lead astra_audit, Astra high. Verify each reported issue, fix demonstrated defects and inspect changes.
+- [ ] F29 Verify and publish the audited build. Run native suites and disposable integration checks, verify release artifacts, downloads and public documentation.
+
+The Astra High repair scopes are cleaner and file-manager behavior (astra_audit), scanner and Explorer (astra_explorer), installed apps and icons (astra_apps), Linux package transactions (astra_linux), and release workflows (astra_release). All three independent reviewers remain read-only. The baseline RustSec check reported zero vulnerability advisories in 397 dependencies, with three maintenance notices in the Linux accessibility stack. Windows baseline tests passed, including 33 scanner comparisons against an independent filesystem walk.

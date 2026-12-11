@@ -34,6 +34,8 @@ pub struct CleanupTarget {
 #[derive(Debug)]
 struct Root {
     directory: File,
+    #[cfg(target_os = "linux")]
+    mount_id: u64,
     path: PathBuf,
     name: String,
     kind: TargetKind,
@@ -116,9 +118,8 @@ pub fn discover_targets() -> Vec<CleanupTarget> {
         .collect();
     let mut seen: HashSet<_> = targets.iter().map(|target| target.path.clone()).collect();
     let mut anchors = HashMap::new();
-    let mut specs = crate::cache_catalog::discover_cache_roots();
+    let (mut specs, mut limited) = crate::cache_catalog::discover_cache_roots();
     specs.sort_by_key(|spec| usize::from(spec.kind == TargetKind::BrowserCache));
-    let mut limited = false;
     for spec in specs {
         if targets.len() >= MAX_TARGETS {
             limited = true;
@@ -231,6 +232,8 @@ fn direct_components(path: &Path) -> io::Result<Vec<OsString>> {
 fn clone_view(root: &Root) -> io::Result<Root> {
     Ok(Root {
         directory: platform::protected_directory(root)?,
+        #[cfg(target_os = "linux")]
+        mount_id: root.mount_id,
         path: root.path.clone(),
         name: root.name.clone(),
         kind: root.kind,
@@ -248,6 +251,8 @@ fn clone_view(root: &Root) -> io::Result<Root> {
 fn child_view(parent: &Root, name: OsString, directory: File) -> Root {
     Root {
         directory,
+        #[cfg(target_os = "linux")]
+        mount_id: parent.mount_id,
         path: parent.path.join(name),
         name: parent.name.clone(),
         kind: parent.kind,
@@ -310,6 +315,19 @@ pub fn preview(targets: &[CleanupTarget], cancelled: &AtomicBool) -> CleanupPrev
     preview_limited(targets, cancelled, MAX_INSPECTED)
 }
 
+#[derive(Default)]
+struct DirectoryListing {
+    names: Vec<ListedName>,
+    inspected: usize,
+    truncated: bool,
+    error: Option<io::Error>,
+}
+
+struct ListedName {
+    name: OsString,
+    may_be_directory: bool,
+}
+
 fn preview_limited(
     targets: &[CleanupTarget],
     cancelled: &AtomicBool,
@@ -343,7 +361,7 @@ fn preview_limited(
                 result.truncated = true;
                 break 'targets;
             }
-            let (names, truncated) = match platform::names(&view, cancelled, remaining) {
+            let listing = match platform::names(&view, cancelled, remaining) {
                 Ok(names) => names,
                 Err(error) => {
                     push_issue(&mut result.issues, &target.root.path, error);
@@ -351,18 +369,35 @@ fn preview_limited(
                     continue;
                 }
             };
-            result.truncated |= truncated;
-            incomplete |= truncated;
-            for name in names {
-                inspected += 1;
+            result.truncated |= listing.truncated;
+            incomplete |= listing.truncated;
+            if let Some(error) = listing.error {
+                push_issue(&mut result.issues, &view.path, error);
+                incomplete = true;
+            }
+            inspected += listing.inspected;
+            for ListedName {
+                name,
+                may_be_directory,
+            } in listing.names
+            {
                 if cancelled.load(Ordering::Relaxed) {
                     result.cancelled = true;
                     break;
                 }
                 if name.to_string_lossy().starts_with(".spacewiz-clean-") {
+                    #[cfg(unix)]
+                    if let Ok(Some(path)) = platform::interrupted_cleanup(&view, &name) {
+                        push_issue(
+                            &mut result.issues,
+                            &path,
+                            "Possible interrupted cleanup. Inspect this preserved item for recovery.",
+                        );
+                        incomplete = true;
+                    }
                     continue;
                 }
-                if target.root.recursive {
+                if target.root.recursive && may_be_directory {
                     match platform::candidate_directory(&view, &name) {
                         Ok(Some(identity)) => {
                             if parents.len() >= MAX_DEPTH || pending.len() >= MAX_QUEUED_DIRECTORIES
@@ -398,6 +433,10 @@ fn preview_limited(
                         continue;
                     }
                 };
+                if result.entries.len() == MAX_CANDIDATES {
+                    result.truncated = true;
+                    break 'targets;
+                }
                 result.entries.push(CleanupEntry {
                     path: view.path.join(&name),
                     bytes: identity.bytes,
@@ -409,14 +448,6 @@ fn preview_limited(
                     identity,
                     parents: Arc::clone(&parents),
                 });
-                if result.entries.len() >= MAX_CANDIDATES {
-                    result.truncated = true;
-                    break 'targets;
-                }
-            }
-            if inspected >= inspection_limit {
-                result.truncated = true;
-                break 'targets;
             }
         }
         if !incomplete && !cancelled.load(Ordering::Relaxed) {
@@ -805,6 +836,67 @@ mod tests {
     }
 
     #[test]
+    fn fresh_and_empty_files_consume_the_limit_and_exact_completion_is_reported() {
+        let fixture = Fixture::new();
+        fixture.file("fresh.tmp", 12);
+        fixture.old_file("empty.tmp", 0);
+        fixture.old_file("eligible.tmp", 14);
+        let targets = [fixture.target()];
+        let stop = AtomicBool::new(false);
+        let partial = preview_limited(&targets, &stop, 2);
+        assert!(partial.truncated);
+        assert_eq!(partial.incomplete_targets, std::slice::from_ref(&fixture.0));
+        let complete = preview_limited(&targets, &stop, 3);
+        assert!(!complete.truncated);
+        assert!(complete.incomplete_targets.is_empty());
+        assert_eq!(complete.entries.len(), 1);
+        assert_eq!(complete.entries[0].name, "eligible.tmp");
+        #[cfg(windows)]
+        {
+            let listing = platform::names(&targets[0].root, &stop, 3).unwrap();
+            assert_eq!(listing.inspected, 3);
+            assert_eq!(listing.names.len(), 1);
+            assert_eq!(listing.names[0].name, "eligible.tmp");
+            assert!(!listing.names[0].may_be_directory);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_device_entries_on_a_different_mount_are_excluded() {
+        let fixture = Fixture::new();
+        fixture.directory("cache");
+        fixture.old_file("file.tmp", 12);
+        let target = fixture.target();
+        let mut view = clone_view(&target.root).unwrap();
+        // Model the gate for a bind mount without requiring a mount namespace
+        // in CI. The handles identify ordinary entries on the same st_dev.
+        view.mount_id ^= 1;
+        assert!(platform::open_child_directory(&view, "cache".as_ref()).is_err());
+        assert_eq!(
+            platform::inspect(&view, "file.tmp".as_ref(), false).unwrap(),
+            None
+        );
+        assert!(platform::verify_root(&view).is_err());
+        assert!(fixture.0.join("file.tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn newly_shared_root_invalidates_a_preview() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let path = fixture.old_file("still-here.tmp", 12);
+        let flag = AtomicBool::new(false);
+        let preview = preview(&[fixture.target()], &flag);
+        assert_eq!(preview.entries.len(), 1);
+        fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o777)).unwrap();
+        let report = clean(&preview.entries, &flag);
+        assert_eq!((report.deleted_files, report.skipped_files), (0, 1));
+        assert!(path.exists());
+    }
+
+    #[test]
     fn deep_cache_traversal_is_bounded() {
         let fixture = Fixture::new();
         let relative = format!("cache/{}", vec!["d"; MAX_DEPTH + 1].join("/"));
@@ -889,6 +981,24 @@ mod tests {
         assert!(cache.entries.is_empty());
         assert!(recovery.exists());
         assert!(linked.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_reports_preserved_items_from_interrupted_cleanups() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let directory = fixture.directory(".spacewiz-clean-42-17");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let preserved = fixture.old_file(".spacewiz-clean-42-17/selected", 12);
+        fixture.directory(".spacewiz-clean-unrelated");
+        fixture.old_file(".spacewiz-clean-unrelated/selected", 10);
+        let preview = preview(&[fixture.target()], &AtomicBool::new(false));
+        assert!(preview.entries.is_empty());
+        assert_eq!(preview.incomplete_targets, std::slice::from_ref(&fixture.0));
+        assert_eq!(preview.issues.len(), 1);
+        assert!(preview.issues[0].contains(&*preserved.to_string_lossy()));
+        assert!(preserved.exists());
     }
 
     #[test]
@@ -1263,20 +1373,43 @@ mod platform {
         root: &Root,
         cancelled: &AtomicBool,
         limit: usize,
-    ) -> io::Result<(Vec<OsString>, bool)> {
+    ) -> io::Result<DirectoryListing> {
         // Resolve the held directory rather than the original potentially renamed
         // path. Candidate handles are checked against this same directory.
-        let mut names = Vec::new();
+        let mut listing = DirectoryListing::default();
         for entry in fs::read_dir(final_path(&root.directory)?)? {
             if cancelled.load(Ordering::Relaxed) {
                 break;
             }
-            names.push(entry?.file_name());
-            if names.len() >= limit {
-                return Ok((names, true));
+            if listing.inspected == limit {
+                listing.truncated = true;
+                break;
             }
+            listing.inspected += 1;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    listing.error = Some(error);
+                    break;
+                }
+            };
+            // Windows supplies metadata with directory enumeration. This only
+            // rejects ineligible files; every admitted file is opened and
+            // verified against the held directory before it enters the preview.
+            let metadata = entry.metadata();
+            if metadata.as_ref().is_ok_and(|metadata| {
+                metadata.is_file()
+                    && (metadata.len() == 0
+                        || metadata.modified().is_ok_and(|time| !old_enough(time)))
+            }) {
+                continue;
+            }
+            listing.names.push(ListedName {
+                name: entry.file_name(),
+                may_be_directory: metadata.map_or(true, |metadata| metadata.is_dir()),
+            });
         }
-        Ok((names, false))
+        Ok(listing)
     }
 
     fn open_candidate(root: &Root, name: &std::ffi::OsStr, deleting: bool) -> io::Result<File> {
@@ -1532,23 +1665,57 @@ mod platform {
         }
     }
 
-    pub fn open_root(path: PathBuf) -> io::Result<Root> {
-        let directory = OpenOptions::new()
+    fn open_directory(path: &Path) -> io::Result<File> {
+        OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)?;
+            .open(path)
+    }
+
+    fn shared_without_sticky(metadata: &std::fs::Metadata) -> bool {
+        metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mount_id(file: &File) -> io::Result<u64> {
+        // A bind mount shares the underlying device and inode. Ask for the
+        // mount of the actual open file, which remains pinned for this check.
+        let mut status: libc::statx = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::statx(
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                libc::STATX_MNT_ID,
+                &mut status,
+            )
+        } == 0
+            && status.stx_mask & libc::STATX_MNT_ID != 0
+        {
+            return Ok(status.stx_mnt_id);
+        }
+        // Kernels predating STATX_MNT_ID expose the same ID through fdinfo.
+        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?
+            .lines()
+            .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+            .ok_or_else(|| io::Error::other("Could not verify the cleanup mount"))
+    }
+
+    pub fn open_root(path: PathBuf) -> io::Result<Root> {
+        let directory = open_directory(&path)?;
         let metadata = directory.metadata()?;
         let current_user = unsafe { libc::geteuid() };
-        let shared_without_sticky = metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0;
         if !metadata.is_dir()
             || (metadata.uid() != current_user && metadata.uid() != 0)
-            || shared_without_sticky
+            || shared_without_sticky(&metadata)
         {
             return Err(io::Error::other(
                 "Temporary folder has an unsafe owner or permissions",
             ));
         }
         Ok(Root {
+            #[cfg(target_os = "linux")]
+            mount_id: mount_id(&directory)?,
             directory,
             name: path.to_string_lossy().into_owned(),
             path,
@@ -1597,8 +1764,13 @@ mod platform {
         }
         let directory = unsafe { File::from_raw_fd(descriptor) };
         let metadata = directory.metadata()?;
+        #[cfg(target_os = "linux")]
+        if mount_id(&directory)? != root.mount_id {
+            return Err(io::Error::other("Skipping a mounted cleanup directory"));
+        }
         if !metadata.is_dir()
             || metadata.uid() != unsafe { libc::geteuid() }
+            || shared_without_sticky(&metadata)
             || metadata.dev() != root.directory.metadata()?.dev()
         {
             return Err(changed());
@@ -1631,11 +1803,45 @@ mod platform {
         )?)?))
     }
 
+    pub fn interrupted_cleanup(root: &Root, name: &std::ffi::OsStr) -> io::Result<Option<PathBuf>> {
+        let recognized = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".spacewiz-clean-"))
+            .and_then(|suffix| suffix.split_once('-'))
+            .is_some_and(|(pid, serial)| {
+                [pid, serial]
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            });
+        if !recognized {
+            return Ok(None);
+        }
+        let directory = open_child_directory(root, name)?;
+        if directory.metadata()?.mode() & 0o777 != 0o700 {
+            return Ok(None);
+        }
+        let mut status: libc::stat = unsafe { std::mem::zeroed() };
+        // Inspect only the directory entry. A recovered item may itself be a
+        // link or another object that was substituted before a cleanup stopped.
+        if unsafe {
+            libc::fstatat(
+                directory.as_raw_fd(),
+                c"selected".as_ptr(),
+                &mut status,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(root.path.join(name).join("selected")))
+    }
+
     pub fn names(
         root: &Root,
         cancelled: &AtomicBool,
         limit: usize,
-    ) -> io::Result<(Vec<OsString>, bool)> {
+    ) -> io::Result<DirectoryListing> {
         // A fresh open file description gives concurrent previews independent
         // enumeration offsets while staying anchored to the retained directory.
         let duplicate = unsafe {
@@ -1660,25 +1866,42 @@ mod platform {
             }
         }
         let directory = Directory(directory);
-        let mut names = Vec::new();
+        let mut listing = DirectoryListing::default();
         loop {
             if cancelled.load(Ordering::Relaxed) {
                 break;
             }
+            // readdir returns null both at EOF and on error. Only EOF has a
+            // clear errno, so reset this thread's errno before each call.
+            #[cfg(target_os = "linux")]
+            let errno = unsafe { libc::__errno_location() };
+            #[cfg(target_os = "macos")]
+            let errno = unsafe { libc::__error() };
+            unsafe { *errno = 0 };
             let entry = unsafe { libc::readdir(directory.0) };
             if entry.is_null() {
+                let error = unsafe { *errno };
+                if error != 0 {
+                    listing.error = Some(io::Error::from_raw_os_error(error));
+                }
                 break;
             }
             let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
             if bytes == b"." || bytes == b".." {
                 continue;
             }
-            names.push(OsString::from_vec(bytes.to_vec()));
-            if names.len() >= limit {
-                return Ok((names, true));
+            if listing.inspected == limit {
+                listing.truncated = true;
+                break;
             }
+            listing.inspected += 1;
+            let kind = unsafe { (*entry).d_type };
+            listing.names.push(ListedName {
+                name: OsString::from_vec(bytes.to_vec()),
+                may_be_directory: matches!(kind, libc::DT_DIR | libc::DT_UNKNOWN),
+            });
         }
-        Ok((names, false))
+        Ok(listing)
     }
 
     fn name_bytes(name: &std::ffi::OsStr) -> io::Result<CString> {
@@ -1690,7 +1913,14 @@ mod platform {
 
     fn open_candidate(root: &Root, name: &std::ffi::OsStr) -> io::Result<Option<File>> {
         let name = name_bytes(name)?;
-        open_regular_at(root.directory.as_raw_fd(), &name)
+        let file = open_regular_at(root.directory.as_raw_fd(), &name)?;
+        #[cfg(target_os = "linux")]
+        if let Some(file) = &file
+            && mount_id(file)? != root.mount_id
+        {
+            return Ok(None);
+        }
+        Ok(file)
     }
 
     fn open_regular_at(directory: std::os::fd::RawFd, name: &CStr) -> io::Result<Option<File>> {
@@ -1776,9 +2006,10 @@ mod platform {
         {
             return Err(io::Error::last_os_error());
         }
-        let matches = open_regular_at(quarantine.directory.as_raw_fd(), moved_name)
-            .and_then(|file| file.map_or(Ok(None), |file| identity(&file)))
-            .is_ok_and(|identity| identity == Some(entry.identity));
+        let matches = root_still_matches(&entry.root).unwrap_or(false)
+            && open_regular_at(quarantine.directory.as_raw_fd(), moved_name)
+                .and_then(|file| file.map_or(Ok(None), |file| identity(&file)))
+                .is_ok_and(|identity| identity == Some(entry.identity));
         if !matches {
             if restore(
                 quarantine.directory.as_raw_fd(),
@@ -1817,9 +2048,18 @@ mod platform {
     }
 
     fn root_still_matches(root: &Root) -> io::Result<bool> {
-        let original = root.directory.metadata()?;
-        let current = std::fs::symlink_metadata(&root.path)?;
-        Ok(current.is_dir() && current.dev() == original.dev() && current.ino() == original.ino())
+        let current = open_directory(&root.path)?;
+        #[cfg(target_os = "linux")]
+        if mount_id(&current)? != root.mount_id {
+            return Ok(false);
+        }
+        let metadata = current.metadata()?;
+        let owner = metadata.uid();
+        Ok(
+            directory_identity(&current)? == directory_identity(&root.directory)?
+                && (owner == unsafe { libc::geteuid() } || owner == 0)
+                && !shared_without_sticky(&metadata),
+        )
     }
 
     #[cfg(target_os = "linux")]

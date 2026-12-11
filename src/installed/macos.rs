@@ -565,22 +565,33 @@ fn trash_bundle(bundle: &Bundle) -> Result<Outcome, String> {
     }
     let trashed_path = trashed
         .and_then(|url| url.path())
-        .map(|path| path.to_string());
-    if let Some(path) = trashed_path {
+        .map(|path| PathBuf::from(path.to_string()));
+    confirm_trash_move(bundle, trashed_path.as_deref())?;
+    Ok(Outcome::Removed(format!(
+        "Moved {} to the Trash.",
+        bundle.row.name
+    )))
+}
+
+fn confirm_trash_move(bundle: &Bundle, destination: Option<&Path>) -> Result<(), String> {
+    if !removal_confirmed_at(
+        &bundle.root,
+        file_identity(&bundle.root_metadata),
+        file_identity(&bundle.parent_metadata),
+        &bundle.path,
+    )? {
+        return Err("macOS reported a move to the Trash. SpaceWiz could not confirm that the original location is empty. Check Applications and the Trash.".into());
+    }
+    if let Some(path) = destination {
         match fs::symlink_metadata(path) {
             Ok(metadata) if file_identity(&metadata) == file_identity(&bundle.metadata) => {}
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied
-                && fs::symlink_metadata(&bundle.path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-            {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 // macOS may allow FileManager to trash an app while protecting the Trash from reads.
             }
             _ => return Err("macOS reported a move to the Trash. SpaceWiz could not match the item there. Check the Trash.".into()),
         }
     }
-    Ok(Outcome::Removed(format!(
-        "Moved {} to the Trash.",
-        bundle.row.name
-    )))
+    Ok(())
 }
 
 fn verify_bundle(bundle: &Bundle) -> Result<(), String> {
@@ -744,5 +755,13 @@ mod tests {
             bundle.row.review
         );
         assert!(bundle.path.is_dir());
+        assert!(confirm_trash_move(&bundle, None).is_err());
+        let destination = temp.0.join("Moved.app");
+        fs::rename(&bundle.path, &destination).unwrap();
+        assert!(confirm_trash_move(&bundle, None).is_ok());
+        assert!(confirm_trash_move(&bundle, Some(&destination)).is_ok());
+        assert!(confirm_trash_move(&bundle, Some(&bundle.root)).is_err());
+        fs::create_dir(&bundle.path).unwrap();
+        assert!(confirm_trash_move(&bundle, Some(&destination)).is_err());
     }
 }
