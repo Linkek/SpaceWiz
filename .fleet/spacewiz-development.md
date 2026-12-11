@@ -69,3 +69,11 @@ The Astra High repair scopes cover Cleaner and file manager (astra_audit), scann
 The 36,000-file Windows CLI fixture returned its first searchable batch during initial indexing and observed creation, rename and deletion. The drive grid passed one-, two- and four-column sizing and keyboard tests. Unix volume-boundary checks cover nested mounts and selecting a child mount explicitly. Windows desktop acceptance covered shortcut conflicts, rebinding, tray startup and shutdown, and search while indexing 18,093 entries across a local directory and an SMB share. Both applications passed native checks on Windows, Linux, Intel Mac and Apple Silicon. The Windows installations were upgraded and opened successfully.
 
 Release verification passed for all 26 public files and their SHA-256 digests. [SpaceWiz native release](https://github.com/Linkek/SpaceWiz/actions/runs/48786889033) · [FindWiz native release](https://github.com/Linkek/FindWiz/actions/runs/48786810327)
+
+## C drive and FindWiz storage
+
+- [x] F37 C: went from zero available to 11.6 GiB free. Removed disposable shader caches, crash dumps, downloaded Wiz installers and compiled Rust artifacts. A clean SQLite checkpoint reclaimed the 4.34 GiB journal. The retained database contains 8,748,782 entries across five roots.
+- [x] F38 Desktop onboarding and Settings, CLI and background workers share a configurable storage folder. Native Windows acceptance and Linux failure tests covered live migration, occupied and offline storage, access denied, disk full and rollback.
+- [x] F39 FindWiz 0.2.1 installed on Windows. The installer matched the public release digest. Verified all 13 downloads, checksums and guide links. [Native package checks](https://github.com/Linkek/FindWiz/actions/runs/48802813699)
+
+The live Windows index moved to D:. A content digest over all entries and roots matched before and after the move. The SQLite database fell from 6,124,720,128 to 3,797,303,296 bytes. NTFS compression used 1,507,028,992 bytes on disk immediately after migration. C: had 18,630,930,432 bytes available after the verified source copy was retired.
