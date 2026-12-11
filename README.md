@@ -157,6 +157,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 ```
 
+## FindWiz
+
+[FindWiz](https://linkek.github.io/FindWiz/) is SpaceWiz’s companion for indexed filename search from your desktop or terminal.
+
 ## License
 
 The [SpaceWiz License 1.0](LICENSE) allows personal and business use, modification, and redistribution. Copies, forks, and repackaged downloads must be distributed free of charge with the original notices and the same terms. Independent, optional paid support is allowed. Third-party components retain their own licenses. Release archives include `LICENSE`, `THIRD-PARTY-NOTICES.txt`, and the Rust standard library's `COPYRIGHT-library.html`.

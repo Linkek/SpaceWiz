@@ -933,6 +933,31 @@ code {
   color: #256d47;
 }
 
+.companion {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px 32px;
+  padding-block: 36px;
+  border-bottom: 1px solid var(--line);
+}
+
+.companion h2 {
+  font-size: 1.55rem;
+  letter-spacing: -.027em;
+}
+
+.companion p {
+  margin-top: 6px;
+  color: var(--muted);
+}
+
+.companion a {
+  color: #cdb5ff;
+  font-weight: 600;
+}
+
 .site-footer {
   display: flex;
   align-items: center;
