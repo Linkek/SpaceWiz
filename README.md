@@ -48,9 +48,11 @@ install -Dm644 share/icons/hicolor/scalable/apps/org.spacewiz.SpaceWiz.svg ~/.lo
 
 ## Review caches
 
-1. Open **Cleaner → Sources**. Temporary folders are selected initially. Check categories or individual sources you want to inspect, or choose **Include all caches**. SpaceWiz discovers recognized locations for your account independently of any disk scan.
-2. Choose **Preview**. The results show eligible file counts and logical bytes by source. Click a source name to inspect its files. Each deletion checkbox starts empty. A partial preview tells you when a limit interrupted inspection. Preview fewer sources to narrow the search.
+1. Open **Cleaner** and choose the locations you want to inspect. Temporary folders are selected initially. Check individual locations or choose **Include all caches**. SpaceWiz discovers recognized locations for your account independently of any disk scan.
+2. Choose **Preview** to open the file list. On a wide window, click a source in the sidebar to inspect its files. In a narrower window, use the source menu above the list. Search by filename, path or source. **Select visible** selects all files that match the current filters, including rows below the fold. Each deletion checkbox starts empty. The footer tracks your selection across filters.
 3. Close the affected apps, check the files or sources you want to clear, and choose **Review deletion…**. The confirmation shows paths, total size and what may need rebuilding. **Confirmed cleanup permanently deletes the selected files and bypasses the Recycle Bin or Trash.**
+
+Open **Preview details** to inspect files that could not be checked. **Partial preview** means the scan was interrupted or reached a limit. You can preview fewer sources to narrow the search.
 
 SpaceWiz checks for nonempty regular files owned by your account and last modified at least seven days ago. It skips symlinks, junctions and files with multiple hard links, keeps the directories, and rechecks file identity before removal. On Linux and macOS, if a changed file needs recovery, cleanup stops and shows its preserved path. Logical bytes can differ from the disk space you regain.
 
@@ -66,7 +68,7 @@ Rules vary by OS and installation layout. Each rule names a specific cache locat
 
 ## Manage installed apps
 
-Open **Installed apps** to search and sort installed software. Check the apps you want to review, then choose **Review selected…**. Each app has its own action and confirmation in the review. An **Uninstall** button can start removal immediately. **Open system manager** hands control to the platform. Refresh the inventory when you return from an external uninstaller.
+Open **Installed apps** to search by name or publisher and compare reported sizes. SpaceWiz loads app icons as you scroll. An app with no usable icon shows its initial. Check the apps you want to review, then choose **Review selected…**. Each app has its own action and confirmation in the review. An **Uninstall** button can start removal immediately. **Open system manager** hands control to the platform. Refresh the inventory when you return from an external uninstaller.
 
 | System | Where apps come from | What happens when you act |
 | --- | --- | --- |

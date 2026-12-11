@@ -12,6 +12,10 @@ use std::os::macos::fs::MetadataExt as MacMetadataExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
+mod icons;
+
+pub(crate) use icons::{IconSource, load_icon};
+
 const SOURCE: &str = "macOS application";
 const SELF_BUNDLE: &str = "org.spacewiz.SpaceWiz";
 const MAX_PLIST_BYTES: u64 = 4 * 1024 * 1024;
@@ -37,6 +41,9 @@ pub(super) fn inventory() -> Result<Inventory, String> {
         let mut inventory = Inventory::default();
         visit_apps(&mut inventory.warnings, |mut bundle| {
             bundle.row.size_bytes = bundle_size(&bundle.path, &bundle.metadata).ok();
+            inventory
+                .icons
+                .insert(bundle.row.id.clone(), IconSource::new(bundle.path));
             inventory.apps.push(bundle.row);
             true
         });

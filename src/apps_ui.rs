@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText, Vec2};
 
-use crate::app::format_bytes;
+use crate::app::{CONTROL_HEIGHT, control_text_edit, format_bytes};
 use crate::icons::{self, Icon};
 use crate::installed::{self, ActionKind, InstalledApp, Inventory, Outcome};
 
@@ -91,6 +91,7 @@ impl Guide {
 }
 
 pub struct InstalledAppsUi {
+    icons: crate::app_icon_cache::AppIconCache,
     backend: Arc<dyn Backend>,
     inventory: Option<Inventory>,
     loaded: bool,
@@ -99,6 +100,8 @@ pub struct InstalledAppsUi {
     query: String,
     source: Option<String>,
     scope: Option<String>,
+    sources: Vec<String>,
+    scopes: Vec<String>,
     largest_first: bool,
     visible: Vec<usize>,
     selected: HashSet<String>,
@@ -109,6 +112,7 @@ pub struct InstalledAppsUi {
 impl Default for InstalledAppsUi {
     fn default() -> Self {
         Self {
+            icons: crate::app_icon_cache::AppIconCache::default(),
             backend: Arc::new(NativeBackend),
             inventory: None,
             loaded: false,
@@ -117,6 +121,8 @@ impl Default for InstalledAppsUi {
             query: String::new(),
             source: None,
             scope: None,
+            sources: Vec::new(),
+            scopes: Vec::new(),
             largest_first: false,
             visible: Vec::new(),
             selected: HashSet::new(),
@@ -124,6 +130,39 @@ impl Default for InstalledAppsUi {
             guide: None,
         }
     }
+}
+
+fn filter_dropdown(
+    ui: &mut egui::Ui,
+    id: &str,
+    width: f32,
+    all_label: &str,
+    selected: &mut Option<String>,
+    options: &[String],
+) -> egui::Response {
+    let mut changed = false;
+    let mut response = egui::ComboBox::from_id_salt(id)
+        .width(width)
+        .truncate()
+        .selected_text(selected.as_deref().unwrap_or(all_label))
+        .show_ui(ui, |ui| {
+            changed |= ui.selectable_value(selected, None, all_label).changed();
+            for value in options {
+                if ui
+                    .selectable_label(selected.as_ref() == Some(value), value)
+                    .clicked()
+                    && selected.as_ref() != Some(value)
+                {
+                    *selected = Some(value.clone());
+                    changed = true;
+                }
+            }
+        })
+        .response;
+    if changed {
+        response.mark_changed();
+    }
+    response
 }
 
 impl InstalledAppsUi {
@@ -175,35 +214,45 @@ impl InstalledAppsUi {
         ui.add_enabled_ui(!busy && !session_active && self.review.is_none(), |ui| {
             self.filters(ui);
             ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 let total = self
                     .inventory
                     .as_ref()
                     .map_or(0, |inventory| inventory.apps.len());
-                ui.label(
-                    RichText::new(format!("{} of {} apps", self.visible.len(), total))
-                        .size(12.0)
-                        .color(MUTED),
-                );
+                let summary = if self.visible.len() == total {
+                    format!("{} apps", total)
+                } else {
+                    format!("{} of {} apps", self.visible.len(), total)
+                };
+                ui.label(RichText::new(summary).size(12.0).color(MUTED));
                 if !self.selected.is_empty() {
+                    ui.separator();
                     ui.label(RichText::new(format!("{} selected", self.selected.len())).strong());
-                    if ui.small_button("Clear selection").clicked() {
+                    if ui
+                        .button("Clear")
+                        .on_hover_text("Clear selection")
+                        .clicked()
+                    {
                         self.selected.clear();
                     }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Review selected…")
-                                    .color(Color32::from_rgb(17, 21, 28))
-                                    .strong(),
-                            )
-                            .fill(ACCENT),
+                        .add_enabled(
+                            !self.selected.is_empty(),
+                            egui::Button::new(RichText::new("Review selected…").strong()).fill(
+                                if self.selected.is_empty() {
+                                    SURFACE
+                                } else {
+                                    ACCENT.gamma_multiply(0.20)
+                                },
+                            ),
                         )
                         .clicked()
                     {
                         self.prepare_review();
                     }
-                }
+                });
             });
             ui.add_space(8.0);
             self.app_list(ui);
@@ -259,6 +308,19 @@ impl InstalledAppsUi {
         self.job = None;
         match result {
             JobResult::Inventory(Ok(inventory)) => {
+                self.icons.reset();
+                let mut sources = BTreeSet::new();
+                let mut scopes = BTreeSet::new();
+                for app in &inventory.apps {
+                    if !app.source.is_empty() {
+                        sources.insert(app.source.as_str());
+                    }
+                    if !app.scope.is_empty() {
+                        scopes.insert(app.scope.as_str());
+                    }
+                }
+                self.sources = sources.into_iter().map(str::to_owned).collect();
+                self.scopes = scopes.into_iter().map(str::to_owned).collect();
                 self.selected.retain(|id| {
                     inventory
                         .apps
@@ -376,146 +438,113 @@ impl InstalledAppsUi {
 
     fn filters(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
-        let wide = width >= 820.0;
-        let search_width = if wide {
-            (width - 506.0).clamp(220.0, 420.0)
+        let search_id = ui.make_persistent_id("installed_apps_search");
+        let changed = if width >= 820.0 {
+            ui.horizontal(|ui| {
+                let search_width = (width - 506.0).clamp(220.0, 420.0);
+                let search_changed = self.search_control(ui, search_id, search_width);
+                let dropdown_changed = self.filter_controls(ui);
+                search_changed || dropdown_changed
+            })
+            .inner
         } else {
-            width
+            let search_changed = ui
+                .horizontal(|ui| self.search_control(ui, search_id, width))
+                .inner;
+            let dropdown_changed = ui.horizontal(|ui| self.filter_controls(ui)).inner;
+            search_changed || dropdown_changed
         };
-        let (search_row, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::hover());
-        let search_rect = egui::Rect::from_min_size(search_row.min, Vec2::new(search_width, 34.0));
-        let mut changed = false;
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(search_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        if changed {
+            self.filter_apps();
+        }
+    }
+
+    fn search_control(&mut self, ui: &mut egui::Ui, id: egui::Id, width: f32) -> bool {
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, CONTROL_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.spacing_mut().interact_size.y = 32.0;
+                ui.set_width(width);
                 icons::ui(ui, Icon::Search, 18.0, MUTED);
-                let clear_width = if self.query.is_empty() { 0.0 } else { 41.0 };
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.query)
+                let has_query = !self.query.is_empty();
+                let clear_width = if has_query {
+                    CONTROL_HEIGHT + ui.spacing().item_spacing.x
+                } else {
+                    0.0
+                };
+                let edit = ui.add(
+                    control_text_edit(ui, &mut self.query)
+                        .id(id)
                         .hint_text("Search apps or publishers")
-                        .desired_width((search_width - 30.0 - clear_width).max(70.0)),
+                        .desired_width(ui.available_width() - clear_width),
                 );
-                changed |= response.changed();
+                let clear = has_query.then(|| icons::button(ui, Icon::Close, "Clear search"));
+                let cleared = clear.as_ref().is_some_and(egui::Response::clicked);
+                if cleared {
+                    self.query.clear();
+                    edit.request_focus();
+                }
                 #[cfg(test)]
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new("installed_search_control"), response.rect)
+                    data.insert_temp(egui::Id::new("installed_search_control"), edit.rect);
+                    data.insert_temp(egui::Id::new("installed_search_id"), edit.id);
+                    data.insert_temp(
+                        egui::Id::new("installed_search_clear"),
+                        clear.map(|clear| clear.rect),
+                    );
                 });
-                if !self.query.is_empty()
-                    && icons::button(ui, Icon::Close, "Clear search").clicked()
-                {
-                    self.query.clear();
-                    changed = true;
-                }
+                edit.changed() || cleared
             },
-        );
-        let controls = if wide {
-            egui::Rect::from_min_max(
-                search_row.min + Vec2::new(search_width + 16.0, 0.0),
-                search_row.max,
-            )
-        } else {
-            ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::hover())
-                .0
-        };
-        let column_width = ((controls.width() - 20.0) / 3.0).min(160.0);
+        )
+        .inner
+    }
+
+    fn filter_controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let column_width =
+            ((ui.available_width() - ui.spacing().item_spacing.x * 2.0) / 3.0).min(160.0);
+        let mut changed = false;
         for column in 0..3 {
-            let rect = egui::Rect::from_min_size(
-                controls.min + Vec2::new(column as f32 * (column_width + 10.0), 0.0),
-                Vec2::new(column_width, 34.0),
-            );
-            let _response = ui
-                .scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            let response = ui
+                .allocate_ui_with_layout(
+                    Vec2::new(column_width, CONTROL_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.spacing_mut().interact_size.y = 32.0;
+                        ui.spacing_mut().interact_size.y = CONTROL_HEIGHT;
                         match column {
-                            0 => {
-                                let sources: BTreeSet<_> = self
-                                    .inventory
-                                    .as_ref()
-                                    .into_iter()
-                                    .flat_map(|inventory| &inventory.apps)
-                                    .map(|app| app.source.clone())
-                                    .filter(|source| !source.is_empty())
-                                    .collect();
-                                egui::ComboBox::from_id_salt("apps_source")
-                                    .width(column_width)
-                                    .truncate()
-                                    .selected_text(self.source.as_deref().unwrap_or("All types"))
-                                    .show_ui(ui, |ui| {
-                                        changed |= ui
-                                            .selectable_value(&mut self.source, None, "All types")
-                                            .changed();
-                                        for source in sources {
-                                            changed |= ui
-                                                .selectable_value(
-                                                    &mut self.source,
-                                                    Some(source.clone()),
-                                                    source,
-                                                )
-                                                .changed();
-                                        }
-                                    })
-                                    .response
-                            }
-                            1 => {
-                                let scopes: BTreeSet<_> = self
-                                    .inventory
-                                    .as_ref()
-                                    .into_iter()
-                                    .flat_map(|inventory| &inventory.apps)
-                                    .map(|app| app.scope.clone())
-                                    .filter(|scope| !scope.is_empty())
-                                    .collect();
-                                egui::ComboBox::from_id_salt("apps_scope")
-                                    .width(column_width)
-                                    .truncate()
-                                    .selected_text(self.scope.as_deref().unwrap_or("All scopes"))
-                                    .show_ui(ui, |ui| {
-                                        changed |= ui
-                                            .selectable_value(&mut self.scope, None, "All scopes")
-                                            .changed();
-                                        for scope in scopes {
-                                            changed |= ui
-                                                .selectable_value(
-                                                    &mut self.scope,
-                                                    Some(scope.clone()),
-                                                    scope,
-                                                )
-                                                .changed();
-                                        }
-                                    })
-                                    .response
-                            }
+                            0 => filter_dropdown(
+                                ui,
+                                "apps_source",
+                                column_width,
+                                "All types",
+                                &mut self.source,
+                                &self.sources,
+                            ),
+                            1 => filter_dropdown(
+                                ui,
+                                "apps_scope",
+                                column_width,
+                                "All scopes",
+                                &mut self.scope,
+                                &self.scopes,
+                            ),
                             _ => {
+                                const SORT_OPTIONS: [(bool, &str); 2] =
+                                    [(false, "Name A–Z"), (true, "Largest first")];
+                                let selected_text = SORT_OPTIONS[usize::from(self.largest_first)].1;
                                 egui::ComboBox::from_id_salt("apps_sort")
                                     .width(column_width)
                                     .truncate()
-                                    .selected_text(if self.largest_first {
-                                        "Largest first"
-                                    } else {
-                                        "Name A–Z"
-                                    })
+                                    .selected_text(selected_text)
                                     .show_ui(ui, |ui| {
-                                        changed |= ui
-                                            .selectable_value(
-                                                &mut self.largest_first,
-                                                false,
-                                                "Name A–Z",
-                                            )
-                                            .changed();
-                                        changed |= ui
-                                            .selectable_value(
-                                                &mut self.largest_first,
-                                                true,
-                                                "Largest first",
-                                            )
-                                            .changed();
+                                        for (largest_first, label) in SORT_OPTIONS {
+                                            changed |= ui
+                                                .selectable_value(
+                                                    &mut self.largest_first,
+                                                    largest_first,
+                                                    label,
+                                                )
+                                                .changed();
+                                        }
                                     })
                                     .response
                             }
@@ -523,17 +552,16 @@ impl InstalledAppsUi {
                     },
                 )
                 .inner;
+            changed |= response.changed();
             #[cfg(test)]
             ui.ctx().data_mut(|data| {
                 data.insert_temp(
                     egui::Id::new(("installed_filter_slot", column)),
-                    _response.rect,
-                )
+                    response.rect,
+                );
             });
         }
-        if changed {
-            self.filter_apps();
-        }
+        changed
     }
 
     fn app_list(&mut self, ui: &mut egui::Ui) {
@@ -554,52 +582,52 @@ impl InstalledAppsUi {
         }
         let table_width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
         let (header, _) =
-            ui.allocate_exact_size(Vec2::new(table_width, 24.0), egui::Sense::hover());
+            ui.allocate_exact_size(Vec2::new(table_width, 29.0), egui::Sense::hover());
         let columns = AppColumns::new(header);
-        fixed_label(ui, columns.name, "Application", 11.0, MUTED, false);
-        if let Some(source) = columns.source {
-            fixed_label(ui, source, "Type / scope", 11.0, MUTED, false);
-        }
-        fixed_label(
-            ui,
-            columns.size,
-            "Reported size / action",
-            11.0,
-            MUTED,
-            true,
-        );
-        ui.separator();
-        egui::ScrollArea::vertical().id_salt("installed_apps_list").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).auto_shrink([false, false]).show_rows(ui, 62.0, self.visible.len(), |ui, range| {
-            for row in range {
-                let app = &inventory.apps[self.visible[row]];
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 62.0), egui::Sense::hover());
-                let columns = AppColumns::new(rect);
-                let mut selected = self.selected.contains(&app.id);
-                ui.painter().rect_filled(rect, 7.0, if selected { ACCENT.gamma_multiply(0.10) } else if row.is_multiple_of(2) { PANEL } else { Color32::TRANSPARENT });
-                let checkbox = ui.add_enabled_ui(app.action != ActionKind::Unavailable, |ui| ui.put(columns.checkbox, egui::Checkbox::without_text(&mut selected))).inner;
-                checkbox.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled() && app.action != ActionKind::Unavailable, selected, format!("Select {} for review, {}, {}, {}", app.name, app.source, app.scope, app.size_bytes.map(format_bytes).unwrap_or_else(|| "size unknown".to_owned()))));
-                #[cfg(test)]
-                ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("installed_app_checkbox", app.id.clone())), checkbox.rect));
-                if checkbox.changed() { if selected { self.selected.insert(app.id.clone()); } else { self.selected.remove(&app.id); } }
-                if app.action == ActionKind::Unavailable { checkbox.on_hover_text(&app.review); }
-                icons::draw(ui.painter(), columns.icon, Icon::Application, if selected { ACCENT } else { MUTED });
-                let name = line_rect(columns.name, 9.0, 21.0);
-                fixed_label(ui, name, &app.name, 14.0, ui.visuals().text_color(), false);
-                let detail = [&app.publisher, &app.version].into_iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
-                fixed_label(ui, line_rect(columns.name, 33.0, 18.0), &detail, 11.0, MUTED, false);
-                if let Some(source) = columns.source {
-                    let _label = fixed_label(ui, line_rect(source, 10.0, 20.0), &app.source, 12.0, ui.visuals().text_color(), false);
-                    #[cfg(test)]
-                    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("installed_app_source", app.id.clone())), _label.rect));
-                    fixed_label(ui, line_rect(source, 34.0, 18.0), &app.scope, 11.0, MUTED, false);
-                }
-                let size_text = app.size_bytes.map(format_bytes).unwrap_or_else(|| "Size unknown".to_owned());
-                let label = fixed_label(ui, line_rect(columns.size, 10.0, 20.0), &size_text, 12.0, ui.visuals().text_color(), true);
-                #[cfg(test)]
-                ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("installed_app_size", app.id.clone())), label.rect));
-                label.on_hover_text("Size reported by the native app inventory. Uninstalling may reclaim a different amount.");
-                fixed_label(ui, line_rect(columns.size, 34.0, 18.0), if columns.source.is_some() { action_label(app.action) } else { &app.source }, 10.0, MUTED, true).on_hover_text(format!("{} · {}\n{}", app.source, app.scope, app.review));
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new("installed_header_row"), header);
+            data.insert_temp(egui::Id::new("installed_header_size"), columns.size);
+            if let Some(source) = columns.source {
+                data.insert_temp(egui::Id::new("installed_header_source"), source);
             }
+        });
+        fixed_label(ui, columns.name, "Application", 12.0, MUTED, false);
+        if let Some(source) = columns.source {
+            fixed_label(ui, source, "Installation", 12.0, MUTED, false);
+        }
+        fixed_label(ui, columns.size, "Reported size", 12.0, MUTED, true);
+        if let Some(action) = columns.action {
+            fixed_label(ui, action, "Removal", 12.0, MUTED, false);
+        }
+        ui.separator();
+        let row_height = if table_width < 720.0 { 82.0 } else { 74.0 };
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical()
+                .id_salt("installed_apps_list")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .auto_shrink([false, false])
+                .show_rows(ui, row_height, self.visible.len(), |ui, range| {
+                    for row in range {
+                        let app = &inventory.apps[self.visible[row]];
+                        let selected = self.selected.contains(&app.id);
+                        if let Some(selected) = draw_app_row(
+                            ui,
+                            app,
+                            inventory.icons.get(&app.id),
+                            &mut self.icons,
+                            selected,
+                            row_height,
+                        ) {
+                            if selected {
+                                self.selected.insert(app.id.clone());
+                            } else {
+                                self.selected.remove(&app.id);
+                            }
+                        }
+                    }
+                });
         });
     }
 
@@ -710,49 +738,274 @@ impl InstalledAppsUi {
     }
 }
 
+fn draw_app_row(
+    ui: &mut egui::Ui,
+    app: &InstalledApp,
+    icon_source: Option<&crate::installed::IconSource>,
+    icon_cache: &mut crate::app_icon_cache::AppIconCache,
+    mut selected: bool,
+    row_height: f32,
+) -> Option<bool> {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_height),
+        egui::Sense::hover(),
+    );
+    // The parent has reserved the complete virtual row. Absolute child widgets
+    // can move their own cursor without changing the next row's position.
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("installed_app_row", &app.id))
+            .global_scope(true)
+            .max_rect(rect),
+    );
+    let ui = &mut row_ui;
+    #[cfg(test)]
+    let drawn_at = ui.input(|input| input.time);
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(("installed_app_row", app.id.clone())),
+            (drawn_at, rect),
+        );
+    });
+    let columns = AppColumns::new(rect);
+    if selected {
+        ui.painter()
+            .rect_filled(rect, 0.0, ACCENT.gamma_multiply(0.09));
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 0.0, SURFACE.gamma_multiply(0.55));
+    }
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        egui::Stroke::new(1.0_f32, Color32::from_rgb(39, 47, 59)),
+    );
+    let checkbox = ui
+        .push_id(("installed_app", &app.id), |ui| {
+            ui.add_enabled_ui(app.action != ActionKind::Unavailable, |ui| {
+                ui.put(
+                    columns.checkbox,
+                    egui::Checkbox::without_text(&mut selected),
+                )
+            })
+            .inner
+        })
+        .inner;
+    checkbox.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            ui.is_enabled() && app.action != ActionKind::Unavailable,
+            selected,
+            format!(
+                "Select {} for review, {}, {}, {}",
+                app.name,
+                app.source,
+                app.scope,
+                app.size_bytes
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "size unknown".to_owned())
+            ),
+        )
+    });
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(("installed_app_checkbox", app.id.clone())),
+            checkbox.rect,
+        );
+    });
+    let changed = checkbox.changed();
+    if app.action == ActionKind::Unavailable {
+        checkbox.on_hover_text(&app.review);
+    }
+    icon_cache.paint(ui, &app.id, &app.name, icon_source, columns.icon);
+    fixed_label(
+        ui,
+        line_rect(columns.name, 13.0, 23.0),
+        &app.name,
+        16.0,
+        ui.visuals().text_color(),
+        false,
+    );
+    let detail = [&app.publisher, &app.version]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    fixed_label(
+        ui,
+        line_rect(columns.name, 39.0, 19.0),
+        &detail,
+        12.0,
+        MUTED,
+        false,
+    );
+    if let Some(source) = columns.source {
+        let _label = fixed_label(
+            ui,
+            line_rect(source, 15.0, 22.0),
+            &app.source,
+            13.0,
+            ui.visuals().text_color(),
+            false,
+        );
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new(("installed_app_source", app.id.clone())),
+                _label.rect,
+            )
+        });
+        fixed_label(
+            ui,
+            line_rect(source, 40.0, 19.0),
+            &app.scope,
+            12.0,
+            MUTED,
+            false,
+        );
+    } else {
+        let metadata = [
+            app.source.as_str(),
+            app.scope.as_str(),
+            action_label(app.action),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let meta_rect = egui::Rect::from_min_max(
+            egui::pos2(columns.name.left(), rect.top() + 61.0),
+            egui::pos2(rect.right() - 18.0, rect.bottom()),
+        );
+        fixed_label(ui, meta_rect, &metadata, 11.0, MUTED, false).on_hover_text(&app.review);
+    }
+    let size_text = app
+        .size_bytes
+        .map(format_bytes)
+        .unwrap_or_else(|| "Unknown".to_owned());
+    let availability_below_size = columns.source.is_some() && columns.action.is_none();
+    let label = fixed_label(
+        ui,
+        line_rect(
+            columns.size,
+            if availability_below_size { 14.0 } else { 26.0 },
+            23.0,
+        ),
+        &size_text,
+        13.0,
+        ui.visuals().text_color(),
+        true,
+    );
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(("installed_app_size", app.id.clone())),
+            label.rect,
+        )
+    });
+    label.on_hover_text(
+        "Size reported by the native app inventory. Uninstalling may reclaim a different amount.",
+    );
+    if availability_below_size {
+        let availability = row_action_label(app.action);
+        let _response = fixed_label(
+            ui,
+            line_rect(columns.size, 41.0, 20.0),
+            availability,
+            12.0,
+            MUTED,
+            true,
+        )
+        .on_hover_text(&app.review);
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new(("installed_app_availability", app.id.clone())),
+                (availability.to_owned(), _response.rect),
+            );
+        });
+    }
+    if let Some(action) = columns.action {
+        fixed_label(
+            ui,
+            line_rect(action, 27.0, 22.0),
+            row_action_label(app.action),
+            12.0,
+            MUTED,
+            false,
+        )
+        .on_hover_text(&app.review);
+    }
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(("installed_app_icon", app.id.clone())),
+            columns.icon,
+        );
+        if let Some(action) = columns.action {
+            data.insert_temp(
+                egui::Id::new(("installed_app_action", app.id.clone())),
+                action,
+            );
+        }
+    });
+    changed.then_some(selected)
+}
+
 struct AppColumns {
     checkbox: egui::Rect,
     icon: egui::Rect,
     name: egui::Rect,
     source: Option<egui::Rect>,
     size: egui::Rect,
+    action: Option<egui::Rect>,
 }
 
 impl AppColumns {
     fn new(row: egui::Rect) -> Self {
-        let wide = row.width() >= 660.0;
-        let right = row.right() - 14.0;
-        let size_left = right - if wide { 160.0 } else { 110.0 };
-        let source_left = size_left - 196.0;
-        let name_right = if wide {
-            source_left - 24.0
+        let medium = row.width() >= 720.0;
+        let wide = row.width() >= 1020.0;
+        let right = row.right() - 18.0;
+        let action_width = 148.0;
+        let action_left = right - action_width;
+        let size_right = if wide { action_left - 28.0 } else { right };
+        let size_left = size_right - if medium { 112.0 } else { 94.0 };
+        let installation_width = (row.width() * 0.21).clamp(170.0, 270.0);
+        let source_right = size_left - 32.0;
+        let source_left = source_right - installation_width;
+        let name_right = if medium {
+            source_left - 28.0
         } else {
-            size_left - 16.0
+            size_left - 18.0
+        };
+        let column = |left, right| {
+            egui::Rect::from_min_max(egui::pos2(left, row.top()), egui::pos2(right, row.bottom()))
         };
         Self {
             checkbox: egui::Rect::from_center_size(
-                egui::pos2(row.left() + 20.0, row.center().y),
+                egui::pos2(row.left() + 18.0, row.center().y),
                 Vec2::splat(22.0),
             ),
             icon: egui::Rect::from_center_size(
-                egui::pos2(row.left() + 50.0, row.center().y),
-                Vec2::splat(25.0),
+                egui::pos2(row.left() + 59.0, row.center().y),
+                Vec2::splat(38.0),
             ),
-            name: egui::Rect::from_min_max(
-                egui::pos2(row.left() + 77.0, row.top()),
-                egui::pos2(name_right, row.bottom()),
-            ),
-            source: wide.then(|| {
-                egui::Rect::from_min_max(
-                    egui::pos2(source_left, row.top()),
-                    egui::pos2(size_left - 24.0, row.bottom()),
-                )
-            }),
-            size: egui::Rect::from_min_max(
-                egui::pos2(size_left, row.top()),
-                egui::pos2(right, row.bottom()),
-            ),
+            name: column(row.left() + 96.0, name_right),
+            source: medium.then(|| column(source_left, source_right)),
+            size: column(size_left, size_right),
+            action: wide.then(|| column(action_left, right)),
         }
+    }
+}
+
+fn row_action_label(action: ActionKind) -> &'static str {
+    match action {
+        ActionKind::Uninstall => "Uninstall",
+        ActionKind::Manage => "System manager",
+        ActionKind::Unavailable => "Unavailable",
     }
 }
 
@@ -771,20 +1024,16 @@ fn fixed_label(
     color: Color32,
     right_align: bool,
 ) -> egui::Response {
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::top_down(if right_align {
-                egui::Align::Max
-            } else {
-                egui::Align::Min
-            })),
-        |ui| {
-            ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).truncate())
-                .on_hover_text(text)
-        },
-    )
-    .inner
+    let mut label_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(
+        egui::Layout::top_down(if right_align {
+            egui::Align::Max
+        } else {
+            egui::Align::Min
+        }),
+    ));
+    label_ui
+        .add(egui::Label::new(RichText::new(text).size(size).color(color)).truncate())
+        .on_hover_text(text)
 }
 
 fn action_label(action: ActionKind) -> &'static str {
@@ -829,7 +1078,7 @@ mod tests {
         fn inventory(&self) -> Result<Inventory, String> {
             Ok(Inventory {
                 apps: self.apps.clone(),
-                warnings: Vec::new(),
+                ..Default::default()
             })
         }
 
@@ -1113,8 +1362,12 @@ mod tests {
     }
 
     #[test]
-    fn rendered_columns_and_toolbar_align_independently_of_text_length() {
+    fn rendered_columns_align_independently_of_text_length() {
         let (mut page, _, ctx) = fixture(Vec::new());
+        let mut style = (*ctx.global_style()).clone();
+        style.spacing.scroll = egui::style::ScrollStyle::solid();
+        style.animation_time = 0.0;
+        ctx.set_global_style(style);
         let apps = &mut page.inventory.as_mut().unwrap().apps;
         apps[0].name = "Short".to_owned();
         apps[0].source = "Win32".to_owned();
@@ -1132,7 +1385,11 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-                |ui| page.show(ui),
+                |ui| {
+                    egui::Frame::new()
+                        .inner_margin(20)
+                        .show(ui, |ui| page.show(ui));
+                },
             );
         };
         draw(&mut page, 1240.0);
@@ -1149,18 +1406,26 @@ mod tests {
         let size_a = row_rect("installed_app_size", "a");
         let size_b = row_rect("installed_app_size", "b");
         assert!((size_a.right() - size_b.right()).abs() < 0.5);
-        assert!(size_a.right() > 1150.0);
-        let search = ctx
-            .data_mut(|data| data.get_temp::<egui::Rect>(egui::Id::new("installed_search_control")))
+        let header_size = ctx
+            .data_mut(|data| data.get_temp::<egui::Rect>(egui::Id::new("installed_header_size")))
             .unwrap();
-        for column in 0..3 {
-            let control = ctx
-                .data_mut(|data| {
-                    data.get_temp::<egui::Rect>(egui::Id::new(("installed_filter_slot", column)))
-                })
-                .unwrap();
-            assert!((control.center().y - search.center().y).abs() < 0.5);
-        }
+        let header_source = ctx
+            .data_mut(|data| data.get_temp::<egui::Rect>(egui::Id::new("installed_header_source")))
+            .unwrap();
+        assert!((header_size.right() - size_a.right()).abs() < 0.5);
+        assert!((header_source.left() - row_rect("installed_app_source", "a").left()).abs() < 0.5);
+        assert!(size_a.right() > 950.0 && size_a.right() < 1100.0);
+        let removal = row_rect("installed_app_action", "a");
+        assert!(removal.left() > size_a.right());
+        assert!(removal.right() > 1150.0);
+        let icon = row_rect("installed_app_icon", "a");
+        assert_eq!(icon.size(), Vec2::splat(38.0));
+        let columns = AppColumns::new(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::new(1240.0, 74.0),
+        ));
+        assert!(columns.name.width() < 1240.0 * 0.45);
+        assert!(columns.source.unwrap().width() > 220.0);
         draw(&mut page, 480.0);
         let size = row_rect("installed_app_size", "a");
         assert!(size.right() <= 480.0);
@@ -1173,5 +1438,358 @@ mod tests {
             .source
             .is_none()
         );
+        assert!(
+            AppColumns::new(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(480.0, 82.0)
+            ))
+            .action
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn medium_rows_show_removal_availability_without_hiding_installation_metadata() {
+        let (mut page, _, ctx) = fixture(Vec::new());
+        let _output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(900.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Frame::new()
+                    .inner_margin(20)
+                    .show(ui, |ui| page.show(ui));
+            },
+        );
+        for (id, expected) in [
+            ("a", "Uninstall"),
+            ("b", "System manager"),
+            ("c", "Unavailable"),
+        ] {
+            let (text, availability) = ctx
+                .data_mut(|data| {
+                    data.get_temp::<(String, egui::Rect)>(egui::Id::new((
+                        "installed_app_availability",
+                        id.to_owned(),
+                    )))
+                })
+                .expect("medium row must visibly describe its removal availability");
+            let size = ctx
+                .data_mut(|data| {
+                    data.get_temp::<egui::Rect>(egui::Id::new((
+                        "installed_app_size",
+                        id.to_owned(),
+                    )))
+                })
+                .unwrap();
+            let source = ctx
+                .data_mut(|data| {
+                    data.get_temp::<egui::Rect>(egui::Id::new((
+                        "installed_app_source",
+                        id.to_owned(),
+                    )))
+                })
+                .expect("installation information remains visible at medium width");
+            assert_eq!(text, expected);
+            assert!(availability.top() > size.bottom());
+            assert!((availability.right() - size.right()).abs() < 0.5);
+            assert!(availability.right() <= 880.0);
+            assert!(source.right() < size.left());
+        }
+    }
+
+    #[test]
+    fn search_and_dropdowns_stay_level_and_clear_returns_keyboard_focus() {
+        let (mut page, _, ctx) = fixture(Vec::new());
+        let mut style = (*ctx.global_style()).clone();
+        style.spacing.interact_size.y = CONTROL_HEIGHT;
+        style.spacing.button_padding = Vec2::new(12.0, 7.0);
+        style.spacing.item_spacing = Vec2::new(9.0, 9.0);
+        for text in [egui::TextStyle::Body, egui::TextStyle::Button] {
+            style
+                .text_styles
+                .insert(text, egui::FontId::proportional(14.0));
+        }
+        ctx.set_global_style(style);
+        let draw = |page: &mut InstalledAppsUi, width, events| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 540.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Frame::new()
+                        .inner_margin(20)
+                        .show(ui, |ui| page.filters(ui));
+                },
+            );
+        };
+        page.query = "App a".to_owned();
+        page.filter_apps();
+        assert_eq!(page.visible.len(), 1);
+        for width in [1240.0, 790.0] {
+            draw(&mut page, width, Vec::new());
+            let (search, clear, dropdowns) = ctx.data_mut(|data| {
+                let search = data
+                    .get_temp::<egui::Rect>(egui::Id::new("installed_search_control"))
+                    .unwrap();
+                let clear = data
+                    .get_temp::<Option<egui::Rect>>(egui::Id::new("installed_search_clear"))
+                    .unwrap()
+                    .unwrap();
+                let dropdowns: [egui::Rect; 3] = std::array::from_fn(|column| {
+                    data.get_temp(egui::Id::new(("installed_filter_slot", column as i32)))
+                        .unwrap()
+                });
+                (search, clear, dropdowns)
+            });
+            let [source, scope, sort] = dropdowns;
+            for control in [search, clear, source, scope, sort] {
+                assert!(
+                    (control.height() - CONTROL_HEIGHT).abs() <= 0.5,
+                    "{control:?}"
+                );
+                assert!(control.right() <= width - 20.0);
+            }
+            assert!((search.center().y - clear.center().y).abs() <= 0.5);
+            assert!(search.right() < clear.left());
+            assert!(source.right() < scope.left() && scope.right() < sort.left());
+            assert!((source.center().y - scope.center().y).abs() <= 0.5);
+            assert!((source.center().y - sort.center().y).abs() <= 0.5);
+            if width > 820.0 {
+                assert!((search.center().y - source.center().y).abs() <= 0.5);
+                assert!(clear.right() < source.left());
+            } else {
+                assert!(search.bottom() < source.top());
+            }
+        }
+        let (clear, search_id) = ctx.data_mut(|data| {
+            (
+                data.get_temp::<Option<egui::Rect>>(egui::Id::new("installed_search_clear"))
+                    .unwrap()
+                    .unwrap(),
+                data.get_temp::<egui::Id>(egui::Id::new("installed_search_id"))
+                    .unwrap(),
+            )
+        });
+        let pos = clear.right_bottom() - Vec2::splat(3.0);
+        for pressed in [true, false] {
+            draw(
+                &mut page,
+                790.0,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(page.query.is_empty());
+        assert_eq!(page.visible.len(), 3);
+        assert!(ctx.memory(|memory| memory.has_focus(search_id)));
+        draw(
+            &mut page,
+            790.0,
+            vec![egui::Event::Text("App B".to_owned())],
+        );
+        assert_eq!(page.query, "App B");
+        assert_eq!(page.visible.len(), 1);
+        draw(
+            &mut page,
+            790.0,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+                egui::Event::Text("App C".to_owned()),
+            ],
+        );
+        assert_eq!(page.query, "App C");
+        assert_eq!(page.visible.len(), 1);
+    }
+
+    #[test]
+    fn virtual_rows_keep_exact_stride_and_checkbox_hits_after_scroll() {
+        for (width, stride) in [(1240.0, 74.0), (480.0, 82.0)] {
+            let (mut page, backend, ctx) = fixture(Vec::new());
+            page.inventory.as_mut().unwrap().apps = (0..30)
+                .map(|index| app(&format!("row-{index:02}"), ActionKind::Uninstall))
+                .collect();
+            page.filter_apps();
+            let mut style = (*ctx.global_style()).clone();
+            style.animation_time = 0.0;
+            ctx.set_global_style(style);
+            let draw = |page: &mut InstalledAppsUi, time, events| {
+                let _output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(width, 620.0),
+                        )),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::Frame::new()
+                            .inner_margin(20)
+                            .show(ui, |ui| page.show(ui));
+                    },
+                );
+            };
+            let rows_at = |time| {
+                (0..30)
+                    .filter_map(|index| {
+                        let id = format!("row-{index:02}");
+                        let drawn = ctx.data_mut(|data| {
+                            data.get_temp::<(f64, egui::Rect)>(egui::Id::new((
+                                "installed_app_row",
+                                id.clone(),
+                            )))
+                        });
+                        drawn
+                            .filter(|(drawn_at, _)| *drawn_at == time)
+                            .map(|(_, rect)| (id, rect))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let check_rows = |rows: &[(String, egui::Rect)]| {
+                assert!(rows.len() >= 2);
+                for pair in rows.windows(2) {
+                    assert!((pair[1].1.top() - pair[0].1.top() - stride).abs() < 0.5);
+                    assert!((pair[0].1.height() - stride).abs() < 0.5);
+                    assert!(pair[0].1.bottom() <= pair[1].1.top() + 0.5);
+                }
+                for (id, row) in rows {
+                    let checkbox = ctx
+                        .data_mut(|data| {
+                            data.get_temp::<egui::Rect>(egui::Id::new((
+                                "installed_app_checkbox",
+                                id.clone(),
+                            )))
+                        })
+                        .unwrap();
+                    assert!(row.contains_rect(checkbox));
+                }
+            };
+            draw(&mut page, 0.0, Vec::new());
+            draw(&mut page, 0.1, Vec::new());
+            let initial_rows = rows_at(0.1);
+            check_rows(&initial_rows);
+            let header = ctx
+                .data_mut(|data| data.get_temp::<egui::Rect>(egui::Id::new("installed_header_row")))
+                .unwrap();
+            assert!(initial_rows[0].1.top() >= header.bottom());
+            let header_click = egui::pos2(initial_rows[0].1.left() + 18.0, header.center().y);
+            for (time, pressed) in [(0.2, true), (0.3, false)] {
+                draw(
+                    &mut page,
+                    time,
+                    vec![
+                        egui::Event::PointerMoved(header_click),
+                        egui::Event::PointerButton {
+                            pos: header_click,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert!(page.selected.is_empty());
+            draw(
+                &mut page,
+                0.4,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(width * 0.5, 550.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -600.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            for step in 1..=16 {
+                draw(&mut page, 0.4 + f64::from(step) * 0.1, Vec::new());
+            }
+            let scrolled_rows = rows_at(2.0);
+            check_rows(&scrolled_rows);
+            assert_ne!(scrolled_rows[0].0, "row-00");
+            let target = scrolled_rows
+                .iter()
+                .find(|(_, rect)| rect.top() > header.bottom() + 30.0 && rect.bottom() < 580.0)
+                .unwrap()
+                .0
+                .clone();
+            let checkbox = ctx
+                .data_mut(|data| {
+                    data.get_temp::<egui::Rect>(egui::Id::new((
+                        "installed_app_checkbox",
+                        target.clone(),
+                    )))
+                })
+                .unwrap();
+            draw(
+                &mut page,
+                2.05,
+                vec![egui::Event::PointerMoved(checkbox.center())],
+            );
+            for (time, pressed) in [(2.1, true), (2.2, false)] {
+                draw(
+                    &mut page,
+                    time,
+                    vec![
+                        egui::Event::PointerMoved(checkbox.center()),
+                        egui::Event::PointerButton {
+                            pos: checkbox.center(),
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert_eq!(page.selected, HashSet::from([target]));
+            assert!(backend.calls.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn inventory_replacement_refreshes_distinct_sorted_filter_options() {
+        let (mut page, _, _) = fixture(Vec::new());
+        assert_eq!(page.sources.len(), 1);
+        assert_eq!(page.scopes, ["Current user"]);
+        let mut inventory = page.inventory.take().unwrap();
+        inventory.apps[0].source = "Zeta".to_owned();
+        inventory.apps[1].source = "Alpha".to_owned();
+        inventory.apps[2].source = "Alpha".to_owned();
+        inventory.apps[0].scope = "System".to_owned();
+        inventory.apps[1].scope.clear();
+        let (sender, receiver) = mpsc::channel();
+        sender.send(JobResult::Inventory(Ok(inventory))).unwrap();
+        page.job = Some(Job {
+            receiver,
+            uninstalling: false,
+        });
+        page.poll();
+        assert_eq!(page.sources, ["Alpha", "Zeta"]);
+        assert_eq!(page.scopes, ["Current user", "System"]);
     }
 }

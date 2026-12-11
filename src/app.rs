@@ -21,6 +21,24 @@ const TEXT: Color32 = Color32::from_rgb(235, 239, 244);
 const MUTED: Color32 = Color32::from_rgb(142, 154, 171);
 const ACCENT: Color32 = Color32::from_rgb(111, 226, 189);
 
+pub(crate) const CONTROL_HEIGHT: f32 = 32.0;
+
+pub(crate) fn control_text_edit<'a>(ui: &egui::Ui, text: &'a mut String) -> egui::TextEdit<'a> {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+    // TextEdit sizes its frame from the font and margins.
+    let vertical_margin = (CONTROL_HEIGHT - row_height).round().max(0.0) as i8;
+    egui::TextEdit::singleline(text)
+        .font(font)
+        .margin(egui::Margin {
+            left: 10,
+            right: 10,
+            top: vertical_margin / 2,
+            bottom: vertical_margin - vertical_margin / 2,
+        })
+        .vertical_align(egui::Align::Center)
+}
+
 #[derive(Clone)]
 struct Entry {
     id: usize,
@@ -79,7 +97,6 @@ struct View {
     crumbs: Vec<(usize, String)>,
     bytes: u64,
     files: u64,
-    errors: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,7 +204,8 @@ impl SpaceWizApp {
         style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(7);
         style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(7);
         style.spacing.item_spacing = Vec2::new(9.0, 9.0);
-        style.spacing.button_padding = Vec2::new(12.0, 8.0);
+        style.spacing.button_padding = Vec2::new(12.0, 7.0);
+        style.spacing.interact_size.y = CONTROL_HEIGHT;
         style
             .text_styles
             .insert(egui::TextStyle::Body, FontId::proportional(14.0));
@@ -376,17 +394,39 @@ impl SpaceWizApp {
             crumbs,
             bytes: folder.bytes,
             files: folder.files,
-            errors: tree
-                .errors
-                .iter()
-                .take(100)
-                .map(|error| format!("{} — {}", error.path.display(), error.message))
-                .collect(),
         };
         drop(tree);
         sort_entries(&mut self.view.entries);
         self.apply_filter();
         self.last_refresh = Instant::now();
+    }
+
+    fn update_scan_view(&mut self, ctx: &egui::Context, workspace_changed: bool) {
+        let Some(scan) = &self.scan else { return };
+        let progress = scan.progress();
+        if !progress.finished {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.workspace != Workspace::Explorer {
+            return;
+        }
+        let marker = ViewProgress {
+            files: progress.files,
+            directories: progress.directories,
+            links: progress.links,
+            errors: progress.errors,
+            mounts: progress.mounts,
+            finished: progress.finished,
+        };
+        if Some(marker) != self.last_progress
+            && (workspace_changed
+                || progress.finished
+                || self.view.entries.is_empty()
+                || self.last_refresh.elapsed() > Duration::from_millis(300))
+        {
+            self.last_progress = Some(marker);
+            self.refresh_view();
+        }
     }
 
     fn apply_filter(&mut self) {
@@ -542,16 +582,33 @@ impl SpaceWizApp {
                 ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Choose a folder…").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new("Choose a folder…")
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .clicked()
+                    {
                         self.choose_folder(ctx);
                     }
                     if let Some(home) = home_dir()
-                        && ui.button("Home folder").clicked()
+                        && ui
+                            .add(
+                                egui::Button::new("Home folder")
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                            )
+                            .clicked()
                     {
                         self.start_scan(home);
                     }
-                    if ui.small_button("Refresh drives").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new("Refresh drives")
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .clicked()
+                    {
                         self.discover_volumes(ctx);
                     }
                 });
@@ -562,7 +619,7 @@ impl SpaceWizApp {
                         .color(MUTED),
                 );
                 let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.path_input)
+                    control_text_edit(ui, &mut self.path_input)
                         .desired_width(f32::INFINITY)
                         .hint_text("Enter a location"),
                 );
@@ -928,20 +985,20 @@ impl SpaceWizApp {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.filter.is_empty()
-                    && icons::button(ui, Icon::Close, "Clear filter").clicked()
-                {
+                let clear = !self.filter.is_empty()
+                    && icons::button(ui, Icon::Close, "Clear filter").clicked();
+                if clear {
                     self.filter.clear();
                     self.apply_filter();
                 }
                 let width = (ui.available_width() - 28.0).clamp(65.0, 265.0);
                 let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
+                    control_text_edit(ui, &mut self.filter)
                         .id_salt("folder_filter")
                         .hint_text("Filter this folder")
                         .desired_width(width),
                 );
-                if self.focus_filter {
+                if self.focus_filter || clear {
                     response.request_focus();
                     self.focus_filter = false;
                 }
@@ -1182,20 +1239,22 @@ impl SpaceWizApp {
             && !self.finder.is_open()
             && !self.show_scan_dialog
         {
-            let selected_row = self.selected.and_then(|id| {
-                self.filtered
-                    .iter()
-                    .position(|&index| self.view.entries[index].id == id)
-            });
+            let selected_row = || {
+                self.selected.and_then(|id| {
+                    self.filtered
+                        .iter()
+                        .position(|&index| self.view.entries[index].id == id)
+                })
+            };
             keyboard_selection = ctx.input(|input| {
                 if input.key_pressed(egui::Key::Home) {
                     Some(0)
                 } else if input.key_pressed(egui::Key::End) {
                     Some(self.filtered.len() - 1)
                 } else if input.key_pressed(egui::Key::ArrowDown) {
-                    Some(selected_row.map_or(0, |row| (row + 1).min(self.filtered.len() - 1)))
+                    Some(selected_row().map_or(0, |row| (row + 1).min(self.filtered.len() - 1)))
                 } else if input.key_pressed(egui::Key::ArrowUp) {
-                    Some(selected_row.unwrap_or(0).saturating_sub(1))
+                    Some(selected_row().unwrap_or(0).saturating_sub(1))
                 } else {
                     None
                 }
@@ -1413,6 +1472,11 @@ impl SpaceWizApp {
 }
 
 impl eframe::App for SpaceWizApp {
+    #[cfg(target_os = "windows")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        crate::windows_wheel::apply_system_scroll_lines(ctx, input);
+    }
+
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root_ui.ctx().clone();
         if let Some(receiver) = &self.volume_discovery {
@@ -1500,30 +1564,10 @@ impl eframe::App for SpaceWizApp {
         {
             self.selected = None;
         }
-        if let Some(scan) = &self.scan {
-            let progress = scan.progress();
-            let marker = ViewProgress {
-                files: progress.files,
-                directories: progress.directories,
-                links: progress.links,
-                errors: progress.errors,
-                mounts: progress.mounts,
-                finished: progress.finished,
-            };
-            if Some(marker) != self.last_progress
-                && (progress.finished
-                    || self.view.entries.is_empty()
-                    || self.last_refresh.elapsed() > Duration::from_millis(300))
-            {
-                self.last_progress = Some(marker);
-                self.refresh_view();
-            }
-            if !progress.finished {
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
-        }
         self.status_bar(root_ui);
+        let previous_workspace = self.workspace;
         self.command_bar(root_ui, ctx);
+        self.update_scan_view(ctx, previous_workspace != self.workspace);
         self.inspector(root_ui, ctx);
         egui::CentralPanel::default()
             .frame(
@@ -1552,14 +1596,31 @@ impl eframe::App for SpaceWizApp {
                 self.jump_to_result(id);
             }
         }
-        egui::Window::new("Scan issues").open(&mut self.show_errors).default_width(650.0).show(ctx, |ui| {
-            ui.label("Some entries could not be inspected. Results include every accessible entry found.");
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                for error in &self.view.errors { ui.label(RichText::new(error).size(12.0).color(MUTED)); ui.separator(); }
+        egui::Window::new("Scan issues")
+            .open(&mut self.show_errors)
+            .default_width(650.0)
+            .show(ctx, |ui| {
+                ui.label("Some entries could not be inspected. Results include every accessible entry found.");
+                ui.add_space(8.0);
+                let errors = self
+                    .scan
+                    .as_ref()
+                    .and_then(|scan| scan.tree.read().ok())
+                    .map_or_else(Vec::new, |tree| {
+                        tree.errors
+                            .iter()
+                            .take(100)
+                            .map(|error| format!("{} — {}", error.path.display(), error.message))
+                            .collect()
+                    });
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    for error in errors {
+                        ui.label(RichText::new(error).size(12.0).color(MUTED));
+                        ui.separator();
+                    }
+                });
+                ui.label(RichText::new("Showing up to 100 recorded issues.").size(11.0).color(MUTED));
             });
-            ui.label(RichText::new("Showing up to 100 recorded issues.").size(11.0).color(MUTED));
-        });
     }
 }
 
@@ -1672,7 +1733,7 @@ fn tab_button(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response 
         })
         .stroke(Stroke::NONE)
         .corner_radius(8)
-        .min_size(Vec2::new(54.0, 30.0)),
+        .min_size(Vec2::new(54.0, CONTROL_HEIGHT)),
     )
 }
 
@@ -2030,6 +2091,34 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    #[test]
+    fn text_edit_pads_the_visible_text_within_the_interactive_frame() {
+        let ctx = egui::Context::default();
+        let mut style = (*ctx.global_style()).clone();
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, FontId::proportional(14.0));
+        ctx.set_global_style(style);
+        let mut text = "A path or filename long enough to reach both sides of the field".to_owned();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let edit = control_text_edit(ui, &mut text)
+                .desired_width(145.0)
+                .show(ui);
+            let frame = edit.response.response.rect;
+            let content = edit.text_clip_rect;
+            assert!((frame.height() - CONTROL_HEIGHT).abs() <= 0.5);
+            assert_eq!(content.left() - frame.left(), 10.0);
+            assert_eq!(frame.right() - content.right(), 10.0);
+            assert!((5.0..=8.0).contains(&(content.top() - frame.top())));
+            assert!((5.0..=8.0).contains(&(frame.bottom() - content.bottom())));
+        });
+    }
+}
+
+#[cfg(test)]
 mod map_interaction_tests {
     use super::*;
 
@@ -2242,6 +2331,80 @@ mod map_interaction_tests {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn finished_scan_refreshes_on_return_to_explorer() {
+        let ctx = egui::Context::default();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let scan = ScanHandle::start(path.clone(), Default::default());
+        scan.wait();
+        let mut app = SpaceWizApp::new(&ctx, Some((path, scan)));
+        app.view = View::default();
+        let previous_refresh = app.last_refresh;
+
+        for workspace in [Workspace::Cleaner, Workspace::Apps] {
+            app.workspace = workspace;
+            app.update_scan_view(&ctx, true);
+            assert!(app.view.entries.is_empty());
+            assert!(app.last_progress.is_none());
+            assert_eq!(app.last_refresh, previous_refresh);
+        }
+
+        app.workspace = Workspace::Explorer;
+        app.update_scan_view(&ctx, true);
+        assert_eq!(app.view.entries.len(), 1);
+        assert!(app.last_progress.is_some_and(|progress| progress.finished));
+    }
+
+    #[test]
+    fn file_list_keeps_selection_on_idle_and_moves_it_with_navigation_keys() {
+        let ctx = egui::Context::default();
+        let mut app = SpaceWizApp::new(&ctx, None);
+        app.view.entries = (0..5)
+            .map(|id| Entry {
+                id,
+                name: format!("File {id}"),
+                kind: NodeKind::File,
+                bytes: 42,
+                files: 1,
+            })
+            .collect();
+        app.filtered = vec![0, 2, 4];
+        app.selected = Some(2);
+        let draw = |app: &mut SpaceWizApp, key: Option<egui::Key>| {
+            let events = key
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect();
+            let _output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(900.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.file_list(ui, &ctx),
+            );
+        };
+        for (key, selected) in [
+            (None, 2),
+            (Some(egui::Key::ArrowDown), 4),
+            (Some(egui::Key::ArrowUp), 2),
+            (Some(egui::Key::Home), 0),
+            (Some(egui::Key::End), 4),
+        ] {
+            draw(&mut app, key);
+            assert_eq!(app.selected, Some(selected));
+        }
+    }
 
     #[test]
     fn a_single_file_scan_lands_on_the_actual_file() {

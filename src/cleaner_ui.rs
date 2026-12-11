@@ -1,13 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use eframe::egui::{self, Color32, RichText, Vec2};
 
-use crate::app::format_bytes;
+use crate::app::{CONTROL_HEIGHT, control_text_edit, format_bytes};
 use crate::cache_catalog::TargetKind;
 use crate::cleaner::{self, CleanupPreview, CleanupReport, CleanupTarget};
 use crate::icons::{self, Icon};
@@ -17,9 +17,14 @@ const SURFACE: Color32 = Color32::from_rgb(30, 36, 47);
 const MUTED: Color32 = Color32::from_rgb(142, 154, 171);
 const TEAL: Color32 = Color32::from_rgb(111, 226, 189);
 const AMBER: Color32 = Color32::from_rgb(246, 180, 95);
+const ROW_HEIGHT: f32 = 40.0;
+const ROW_GAP: f32 = 4.0;
+const GUTTER: f32 = 10.0;
+const FOOTER_HEIGHT: f32 = CONTROL_HEIGHT + 16.0;
+const WIDE_REVIEW: f32 = 840.0;
 
 enum JobResult {
-    Preview(CleanupPreview, Vec<PreviewGroup>),
+    Preview(Box<Review>),
     Clean(CleanupReport),
 }
 
@@ -28,9 +33,40 @@ struct PreviewGroup {
     path: PathBuf,
     kind: TargetKind,
     entries: Vec<usize>,
-    bytes: u64,
+    bytes: u128,
     age_days: Option<(u64, u64)>,
     partial: bool,
+}
+
+struct Review {
+    preview: CleanupPreview,
+    groups: Vec<PreviewGroup>,
+    entry_groups: Vec<Option<usize>>,
+    file_search: Vec<String>,
+    source_search: Vec<String>,
+    total_bytes: u128,
+    selection: Selection,
+    active_group: Option<usize>,
+    filter: String,
+    source_filter: String,
+    visible: Vec<usize>,
+    visible_groups: Vec<usize>,
+    reset_file_scroll: bool,
+    reset_source_scroll: bool,
+    show_details: bool,
+    confirmation: Option<Confirmation>,
+}
+
+#[derive(Default)]
+struct Selection {
+    indices: HashSet<usize>,
+    bytes: u128,
+    group_counts: Vec<usize>,
+}
+
+struct Confirmation {
+    indices: Vec<usize>,
+    kinds: Vec<TargetKind>,
 }
 
 const KINDS: [TargetKind; 5] = [
@@ -53,16 +89,10 @@ pub struct CleanerUi {
     discovery: Option<Receiver<Vec<CleanupTarget>>>,
     sources_open: bool,
     chosen_targets: HashSet<usize>,
-    preview: Option<CleanupPreview>,
-    selected: HashSet<usize>,
+    review: Option<Box<Review>>,
     job: Option<Job>,
     report: Option<CleanupReport>,
     error: Option<String>,
-    filter: String,
-    visible: Vec<usize>,
-    groups: Vec<PreviewGroup>,
-    active_group: Option<usize>,
-    confirmation: bool,
     reveal_job: Option<Receiver<Result<(), String>>>,
 }
 
@@ -78,8 +108,23 @@ impl CleanerUi {
             });
             self.discovery = Some(receiver);
         }
-        let busy = self.job.is_some();
+        if !self.sources_open
+            && self.job.is_none()
+            && let Some(review) = &mut self.review
+        {
+            let action = review.show(ui, self.error.as_deref());
+            match action {
+                ReviewAction::KeepReviewing => {}
+                ReviewAction::ChangeLocations => self.sources_open = true,
+                ReviewAction::Delete(indices) => self.start_clean(ui.ctx(), &indices),
+            }
+        } else {
+            self.setup(ui);
+        }
+    }
 
+    fn setup(&mut self, ui: &mut egui::Ui) {
+        let busy = self.job.is_some();
         egui::ScrollArea::vertical()
             .id_salt("cleaner_page")
             .auto_shrink([false, false])
@@ -89,15 +134,17 @@ impl CleanerUi {
                 ui.add_space(((ui.available_width() - column_width) * 0.5).max(0.0));
                 ui.vertical(|ui| {
                 ui.set_width(column_width);
-                ui.add_space(28.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     icons::ui(ui, Icon::Cleaner, 26.0, AMBER);
                     ui.label(RichText::new("Cache cleanup").size(28.0).strong());
                 });
                 ui.label(RichText::new("Preview files modified over 7 days ago in recognized temporary and cache locations. Choose what to remove after the preview. Links and hard-linked files are excluded, and folders are kept.").color(MUTED));
-                ui.add_space(22.0);
+                ui.add_space(10.0);
 
-                ui.add_enabled_ui(!busy, |ui| self.target_picker(ui));
+                if !busy {
+                    self.target_picker(ui);
+                }
                 if let Some(job) = &self.job {
                     ui.add_space(12.0);
                     ui.horizontal_wrapped(|ui| {
@@ -160,15 +207,10 @@ impl CleanerUi {
                         self.reveal_job = Some(receiver);
                     }
                 }
-                ui.add_enabled_ui(!busy, |ui| self.preview_panel(ui));
                 ui.add_space(24.0);
                 });
                 });
             });
-
-        if self.confirmation {
-            self.confirm(ui.ctx());
-        }
     }
 
     fn target_picker(&mut self, ui: &mut egui::Ui) {
@@ -201,9 +243,14 @@ impl CleanerUi {
         egui::Frame::new().fill(PANEL).corner_radius(12).inner_margin(16).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 icons::ui(ui, Icon::Folder, 22.0, AMBER);
-                ui.toggle_value(&mut self.sources_open, format!("Sources ({}/{})", self.chosen_targets.len(), targets.len()));
+                let source_label = if self.review.is_some() && self.sources_open {
+                    "Back to review".into()
+                } else {
+                    format!("Locations ({}/{})", self.chosen_targets.len(), targets.len())
+                };
+                ui.toggle_value(&mut self.sources_open, source_label);
                 let preview_label = if self.chosen_targets.len() == 1 { "Preview 1 location".into() } else { format!("Preview {} locations", self.chosen_targets.len()) };
-                let button = egui::Button::new(RichText::new(preview_label).color(Color32::from_rgb(17, 30, 27)).strong()).fill(TEAL).min_size(Vec2::new(158.0, 38.0));
+                let button = egui::Button::new(RichText::new(preview_label).color(Color32::from_rgb(17, 30, 27)).strong()).fill(TEAL).min_size(Vec2::new(158.0, CONTROL_HEIGHT));
                 preview_clicked = ui.add_enabled(!self.chosen_targets.is_empty(), button).clicked();
                 #[cfg(windows)]
                 if ui.link("Windows storage settings").on_hover_text("Review Windows-managed temporary files and cleanup recommendations").clicked() {
@@ -276,373 +323,10 @@ impl CleanerUi {
             }
         });
         if changed {
-            self.invalidate_preview();
+            self.review = None;
         }
         if preview_clicked {
             self.start_preview(ui.ctx());
-        }
-    }
-
-    fn invalidate_preview(&mut self) {
-        self.preview = None;
-        self.selected.clear();
-        self.visible.clear();
-        self.groups.clear();
-        self.active_group = None;
-        self.confirmation = false;
-        self.filter.clear();
-    }
-
-    fn source_results(&mut self, ui: &mut egui::Ui) {
-        if self.groups.is_empty() {
-            return;
-        }
-        ui.add_space(18.0);
-        ui.label(RichText::new("Preview by source").size(19.0).strong());
-        ui.label(RichText::new("Checkboxes select each source’s listed files. Click a source name to inspect its files.").small().color(MUTED));
-        let mut active_changed = false;
-        egui::Frame::new()
-            .fill(PANEL)
-            .corner_radius(10)
-            .inner_margin(10)
-            .show(ui, |ui| {
-                let height =
-                    (self.groups.len() as f32 * (48.0 + ui.spacing().item_spacing.y)).min(172.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("cleaner_preview_sources")
-                    .min_scrolled_height(height)
-                    .max_height(height)
-                    .auto_shrink([false, true])
-                    .show_rows(ui, 48.0, self.groups.len(), |ui, rows| {
-                        for index in rows {
-                            let group = &self.groups[index];
-                            ui.push_id(index, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.set_min_height(48.0);
-                                    let any = group
-                                        .entries
-                                        .iter()
-                                        .any(|entry| self.selected.contains(entry));
-                                    let mut all = !group.entries.is_empty()
-                                        && group
-                                            .entries
-                                            .iter()
-                                            .all(|entry| self.selected.contains(entry));
-                                    let mixed = any && !all;
-                                    let checkbox = ui.add_enabled(
-                                        !group.entries.is_empty(),
-                                        egui::Checkbox::new(&mut all, "").indeterminate(mixed),
-                                    );
-                                    checkbox.widget_info(|| {
-                                        egui::WidgetInfo::selected(
-                                            egui::WidgetType::Checkbox,
-                                            ui.is_enabled() && !group.entries.is_empty(),
-                                            all,
-                                            format!(
-                                                "Select all {} listed files from {}",
-                                                group.entries.len(),
-                                                group.name
-                                            ),
-                                        )
-                                    });
-                                    #[cfg(test)]
-                                    ui.ctx().data_mut(|data| {
-                                        data.insert_temp(
-                                            egui::Id::new(("cleaner_group", index)),
-                                            checkbox.rect,
-                                        )
-                                    });
-                                    if checkbox.changed() {
-                                        for entry in &group.entries {
-                                            if all {
-                                                self.selected.insert(*entry);
-                                            } else {
-                                                self.selected.remove(entry);
-                                            }
-                                        }
-                                    }
-                                    ui.vertical(|ui| {
-                                        let active = self.active_group == Some(index);
-                                        if ui
-                                            .add(
-                                                egui::Button::selectable(
-                                                    active,
-                                                    RichText::new(&group.name).strong(),
-                                                )
-                                                .frame(false)
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(kind_help(group.kind))
-                                            .clicked()
-                                        {
-                                            self.active_group =
-                                                if active { None } else { Some(index) };
-                                            active_changed = true;
-                                        }
-                                        let age = match group.age_days {
-                                            Some((youngest, oldest)) if youngest == oldest => {
-                                                format!(" · {youngest} days old")
-                                            }
-                                            Some((youngest, oldest)) => {
-                                                format!(" · {youngest}–{oldest} days old")
-                                            }
-                                            None => String::new(),
-                                        };
-                                        let partial =
-                                            if group.partial { " · partial" } else { "" };
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} listed files · {}{age}{partial}",
-                                                group.entries.len(),
-                                                format_bytes(group.bytes)
-                                            ))
-                                            .small()
-                                            .color(if group.partial { AMBER } else { MUTED }),
-                                        );
-                                    });
-                                });
-                            });
-                        }
-                    });
-            });
-        if self.active_group.is_some() && ui.link("Show all sources").clicked() {
-            self.active_group = None;
-            active_changed = true;
-        }
-        if active_changed && let Some(preview) = &self.preview {
-            self.visible = matching_entries(
-                preview,
-                &self.filter,
-                self.active_group.and_then(|index| self.groups.get(index)),
-            );
-        }
-    }
-
-    fn preview_panel(&mut self, ui: &mut egui::Ui) {
-        if self.preview.is_some() {
-            self.source_results(ui);
-        }
-        let Some(preview) = &self.preview else {
-            return;
-        };
-        ui.add_space(18.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Review files").size(20.0).strong());
-            let total = preview
-                .entries
-                .iter()
-                .fold(0_u64, |total, entry| total.saturating_add(entry.bytes));
-            ui.label(
-                RichText::new(format!(
-                    "{} candidates · {} eligible in preview",
-                    preview.entries.len(),
-                    format_bytes(total)
-                ))
-                .color(MUTED),
-            );
-            if preview.cancelled {
-                ui.colored_label(AMBER, "Partial preview · scan cancelled");
-            }
-            if preview.truncated {
-                ui.colored_label(
-                    AMBER,
-                    "Preview limit reached · only listed files can be selected",
-                );
-            }
-        });
-        issues(ui, "Files that could not be checked", &preview.issues);
-        if preview.entries.is_empty() {
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("No eligible files were listed in these locations.").color(TEAL),
-            );
-            return;
-        }
-        ui.add_space(8.0);
-        let mut filter_changed = false;
-        let mut select_visible = false;
-        ui.horizontal_wrapped(|ui| {
-            filter_changed = ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("Filter by source, filename or path")
-                        .desired_width(260.0),
-                )
-                .changed();
-            select_visible = ui.button("Select visible").clicked();
-            if ui.button("Clear selection").clicked() {
-                self.selected.clear();
-            }
-        });
-        if filter_changed {
-            self.visible = matching_entries(
-                preview,
-                &self.filter,
-                self.active_group.and_then(|index| self.groups.get(index)),
-            );
-        }
-        if select_visible {
-            self.selected.extend(self.visible.iter().copied());
-        }
-        let visible = &self.visible;
-        ui.add_space(6.0);
-        egui::Frame::new()
-            .fill(PANEL)
-            .corner_radius(8)
-            .inner_margin(8)
-            .show(ui, |ui| {
-                let height = (visible.len() as f32 * (48.0 + ui.spacing().item_spacing.y))
-                    .clamp(48.0, 330.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("cleanup_candidates")
-                    .min_scrolled_height(height)
-                    .max_height(height)
-                    .auto_shrink([false, true])
-                    .show_rows(ui, 48.0, visible.len(), |ui, rows| {
-                        for row in rows {
-                            let index = visible[row];
-                            let entry = &preview.entries[index];
-                            let age_days =
-                                entry.modified.elapsed().unwrap_or_default().as_secs() / 86_400;
-                            let mut selected = self.selected.contains(&index);
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(48.0);
-                                let checkbox = ui.checkbox(&mut selected, "");
-                                #[cfg(test)]
-                                ui.ctx().data_mut(|data| {
-                                    data.insert_temp(
-                                        egui::Id::new(("cleaner_entry", index)),
-                                        checkbox.rect,
-                                    )
-                                });
-                                checkbox.widget_info(|| {
-                                    egui::WidgetInfo::selected(
-                                        egui::WidgetType::Checkbox,
-                                        ui.is_enabled(),
-                                        selected,
-                                        format!("Select {}", entry.path.display()),
-                                    )
-                                });
-                                ui.vertical(|ui| {
-                                    ui.set_width((ui.available_width() - 115.0).max(100.0));
-                                    let name = entry
-                                        .path
-                                        .file_name()
-                                        .unwrap_or(entry.path.as_os_str())
-                                        .to_string_lossy();
-                                    if ui
-                                        .add(
-                                            egui::Label::new(RichText::new(name).strong())
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_text(entry.path.to_string_lossy())
-                                        .clicked()
-                                    {
-                                        selected = !selected;
-                                    }
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(entry.path.to_string_lossy())
-                                                .small()
-                                                .color(MUTED),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(entry.path.to_string_lossy());
-                                });
-                                if selected {
-                                    self.selected.insert(index);
-                                } else {
-                                    self.selected.remove(&index);
-                                }
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new(format_bytes(entry.bytes)).color(MUTED));
-                                    ui.label(
-                                        RichText::new(format!("{age_days} days old"))
-                                            .small()
-                                            .color(MUTED),
-                                    );
-                                });
-                            });
-                        }
-                    });
-                if visible.is_empty() {
-                    ui.label(RichText::new("No files match this filter.").color(MUTED));
-                }
-            });
-        ui.add_space(8.0);
-        let selected_bytes = self
-            .selected
-            .iter()
-            .filter_map(|index| preview.entries.get(*index))
-            .fold(0_u64, |total, entry| total.saturating_add(entry.bytes));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} selected · {}",
-                    self.selected.len(),
-                    format_bytes(selected_bytes)
-                ))
-                .strong(),
-            );
-            let button = egui::Button::new(RichText::new("Review deletion…").color(AMBER))
-                .min_size(Vec2::new(160.0, 38.0));
-            if ui.add_enabled(!self.selected.is_empty(), button).clicked() {
-                self.confirmation = true;
-            }
-        });
-    }
-
-    fn confirm(&mut self, ctx: &egui::Context) {
-        let Some(preview) = &self.preview else {
-            self.confirmation = false;
-            return;
-        };
-        let selected: Vec<_> = preview
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| self.selected.contains(index))
-            .map(|(_, entry)| entry)
-            .collect();
-        let total = selected
-            .iter()
-            .fold(0_u64, |total, entry| total.saturating_add(entry.bytes));
-        let mut delete = false;
-        let mut cancel = false;
-        let response = egui::Modal::new(egui::Id::new("confirm_cleanup")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 580.0));
-            ui.label(RichText::new("Permanently delete selected files?").size(23.0).strong());
-            ui.label(RichText::new(format!("{} files · {} of logical file data", selected.len(), format_bytes(total))).color(AMBER));
-            ui.label("These files will be removed directly. They will bypass the Recycle Bin and Trash. The cleaner rechecks each file and skips files that changed or became unsafe.");
-            let kinds: Vec<_> = KINDS.into_iter().filter(|kind| *kind != TargetKind::Temporary && selected.iter().any(|entry| entry.kind == *kind)).collect();
-            if !kinds.is_empty() {
-                ui.add_space(6.0);
-                ui.label(RichText::new("Close the affected applications before deleting their caches.").color(AMBER));
-                egui::ScrollArea::vertical().id_salt("cleanup_effects").max_height(90.0).show(ui, |ui| {
-                    for kind in kinds { ui.label(RichText::new(kind_help(kind)).small().color(MUTED)); }
-                });
-            }
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical().id_salt("cleanup_confirmation_files").max_height((ctx.content_rect().height() * 0.22).clamp(80.0, 190.0)).show_rows(ui, 22.0, selected.len(), |ui, rows| {
-                for row in rows {
-                    let entry = selected[row];
-                    ui.add(egui::Label::new(RichText::new(entry.path.to_string_lossy()).small()).truncate()).on_hover_text(entry.path.to_string_lossy());
-                }
-            });
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                cancel = ui.button("Keep files").clicked();
-                delete = ui.add_enabled(!selected.is_empty(), egui::Button::new(RichText::new(format!("Delete {} files permanently", selected.len())).color(Color32::from_rgb(45, 28, 9)).strong()).fill(AMBER)).clicked();
-            });
-        });
-        if cancel || response.should_close() {
-            self.confirmation = false;
-        }
-        if delete {
-            self.confirmation = false;
-            self.start_clean(ctx);
         }
     }
 
@@ -661,15 +345,13 @@ impl CleanerUi {
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = cleaner::preview(&targets, &flag);
-            let groups = preview_groups(&targets, &result);
-            let _ = sender.send(JobResult::Preview(result, groups));
+            let preview = cleaner::preview(&targets, &flag);
+            let _ = sender.send(JobResult::Preview(Box::new(Review::new(&targets, preview))));
             ctx.request_repaint();
         });
-        self.invalidate_preview();
+        self.review = None;
         self.report = None;
         self.error = None;
-        self.filter.clear();
         self.job = Some(Job {
             receiver,
             cancelled,
@@ -677,16 +359,13 @@ impl CleanerUi {
         });
     }
 
-    fn start_clean(&mut self, ctx: &egui::Context) {
-        let Some(preview) = &self.preview else {
+    fn start_clean(&mut self, ctx: &egui::Context, indices: &[usize]) {
+        let Some(review) = &self.review else {
             return;
         };
-        let selected: Vec<_> = preview
-            .entries
+        let selected: Vec<_> = indices
             .iter()
-            .enumerate()
-            .filter(|(index, _)| self.selected.contains(index))
-            .map(|(_, entry)| entry.clone())
+            .map(|&index| review.preview.entries[index].clone())
             .collect();
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
@@ -744,17 +423,14 @@ impl CleanerUi {
             return;
         };
         match job.receiver.try_recv() {
-            Ok(JobResult::Preview(preview, groups)) => {
-                self.visible = (0..preview.entries.len()).collect();
-                self.preview = Some(preview);
-                self.groups = groups;
-                self.active_group = None;
+            Ok(JobResult::Preview(review)) => {
+                self.review = Some(review);
                 self.sources_open = false;
                 self.job = None;
             }
             Ok(JobResult::Clean(report)) => {
                 self.report = Some(report);
-                self.invalidate_preview();
+                self.review = None;
                 self.job = None;
             }
             Err(TryRecvError::Disconnected) => {
@@ -762,8 +438,7 @@ impl CleanerUi {
                     "The cleanup worker stopped unexpectedly. Preview again before continuing."
                         .into(),
                 );
-                self.preview = None;
-                self.selected.clear();
+                self.review = None;
                 self.job = None;
             }
             Err(TryRecvError::Empty) => {}
@@ -775,6 +450,756 @@ impl Drop for Job {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
+}
+
+enum ReviewAction {
+    KeepReviewing,
+    ChangeLocations,
+    Delete(Vec<usize>),
+}
+
+impl Review {
+    fn new(targets: &[CleanupTarget], preview: CleanupPreview) -> Self {
+        let incomplete: HashSet<_> = preview
+            .incomplete_targets
+            .iter()
+            .map(PathBuf::as_path)
+            .collect();
+        let mut groups: Vec<_> = targets
+            .iter()
+            .map(|target| PreviewGroup {
+                name: target.name.clone(),
+                path: target.path.clone(),
+                kind: target.kind,
+                entries: Vec::new(),
+                bytes: 0,
+                age_days: None,
+                partial: incomplete.contains(target.path.as_path()),
+            })
+            .collect();
+        let targets_by_path: HashMap<_, _> = targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| (target.path.as_path(), index))
+            .collect();
+        let now = SystemTime::now();
+        let mut total_bytes = 0;
+        for (index, entry) in preview.entries.iter().enumerate() {
+            let bytes = u128::from(entry.bytes);
+            total_bytes += bytes;
+            if let Some(&group_index) = targets_by_path.get(entry.source_path()) {
+                let group = &mut groups[group_index];
+                group.entries.push(index);
+                group.bytes += bytes;
+                let age = days_old(now, entry.modified);
+                group.age_days = Some(group.age_days.map_or((age, age), |(youngest, oldest)| {
+                    (youngest.min(age), oldest.max(age))
+                }));
+            }
+        }
+        groups.sort_by(|left, right| {
+            right
+                .bytes
+                .cmp(&left.bytes)
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        let mut entry_groups = vec![None; preview.entries.len()];
+        for (group_index, group) in groups.iter().enumerate() {
+            for &index in &group.entries {
+                entry_groups[index] = Some(group_index);
+            }
+        }
+        let visible = (0..preview.entries.len()).collect();
+        let visible_groups = (0..groups.len()).collect();
+        let file_search = preview
+            .entries
+            .iter()
+            .map(|entry| format!("{}\n{}", entry.path.display(), entry.target_name).to_lowercase())
+            .collect();
+        let source_search = groups
+            .iter()
+            .map(|group| format!("{}\n{}", group.name, group.path.display()).to_lowercase())
+            .collect();
+        let selection = Selection {
+            group_counts: vec![0; groups.len()],
+            ..Default::default()
+        };
+        Self {
+            preview,
+            groups,
+            entry_groups,
+            file_search,
+            source_search,
+            total_bytes,
+            selection,
+            visible,
+            visible_groups,
+            active_group: None,
+            filter: String::new(),
+            source_filter: String::new(),
+            reset_file_scroll: true,
+            reset_source_scroll: true,
+            show_details: false,
+            confirmation: None,
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, error: Option<&str>) -> ReviewAction {
+        let mut change_locations = false;
+        let partial = self.preview.cancelled
+            || self.preview.truncated
+            || !self.preview.incomplete_targets.is_empty();
+        ui.horizontal(|ui| {
+            icons::ui(ui, Icon::Cleaner, 24.0, AMBER);
+            ui.label(RichText::new("Cache cleanup").size(23.0).strong());
+            ui.label(
+                RichText::new(format!(
+                    "{} candidates · {} eligible",
+                    self.preview.entries.len(),
+                    review_bytes(self.total_bytes)
+                ))
+                .color(MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                change_locations = ui.add(control_button("Change locations")).clicked();
+                if partial || !self.preview.issues.is_empty() {
+                    let label = if partial {
+                        "Partial preview"
+                    } else {
+                        "Preview details"
+                    };
+                    if ui
+                        .add(control_button(RichText::new(label).color(AMBER)))
+                        .clicked()
+                    {
+                        self.show_details = true;
+                    }
+                }
+            });
+        });
+        if let Some(error) = error {
+            ui.colored_label(AMBER, error);
+        }
+
+        let full = ui.available_rect_before_wrap();
+        let footer_rect = egui::Rect::from_min_max(
+            egui::pos2(full.left(), (full.bottom() - FOOTER_HEIGHT).max(full.top())),
+            full.max,
+        );
+        let body_rect = egui::Rect::from_min_max(
+            full.min,
+            egui::pos2(full.right(), (footer_rect.top() - GUTTER).max(full.top())),
+        );
+        ui.allocate_rect(full, egui::Sense::hover());
+        let wide = body_rect.width() >= WIDE_REVIEW;
+        let mut files_rect = body_rect;
+        if wide {
+            let mut sources_rect = body_rect;
+            sources_rect.max.x =
+                sources_rect.left() + (body_rect.width() * 0.26).clamp(244.0, 305.0);
+            files_rect.min.x = sources_rect.right() + GUTTER;
+            let mut sources = pane_ui(ui, "review_sources", sources_rect);
+            review_frame().show(&mut sources, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Sources").size(16.0).strong());
+                    ui.label(
+                        RichText::new(self.groups.len().to_string())
+                            .small()
+                            .color(MUTED),
+                    );
+                });
+                self.source_picker(ui, ui.available_height());
+            });
+        }
+        let mut files = pane_ui(ui, "review_files", files_rect);
+        review_frame().show(&mut files, |ui| self.files(ui, wide));
+        self.footer(ui, footer_rect);
+
+        if self.show_details {
+            self.details(ui.ctx());
+        }
+        if let Some(indices) = self.confirm(ui.ctx()) {
+            return ReviewAction::Delete(indices);
+        }
+        if change_locations {
+            ReviewAction::ChangeLocations
+        } else {
+            ReviewAction::KeepReviewing
+        }
+    }
+
+    fn source_picker(&mut self, ui: &mut egui::Ui, max_height: f32) -> bool {
+        let choose_all = ui
+            .add(control_button("All sources").selected(self.active_group.is_none()))
+            .clicked();
+        let mut new_active = if choose_all { None } else { self.active_group };
+        if self.groups.len() >= 8 {
+            let search = control_text_edit(ui, &mut self.source_filter).hint_text("Find a source");
+            if ui.add(search.desired_width(f32::INFINITY)).changed() {
+                let filter = self.source_filter.to_lowercase();
+                self.visible_groups = self
+                    .source_search
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, key)| key.contains(&filter))
+                    .map(|(index, _)| index)
+                    .collect();
+                self.reset_source_scroll = true;
+            }
+        }
+        let height = ui.available_height().min(max_height).max(0.0);
+        if self.visible_groups.is_empty() {
+            ui.label(
+                RichText::new(if self.groups.is_empty() {
+                    "No scanned sources."
+                } else {
+                    "No sources match."
+                })
+                .color(MUTED),
+            );
+        } else {
+            new_active = self.source_rows(ui, height, new_active);
+        }
+        let active_changed = new_active != self.active_group;
+        if active_changed {
+            self.active_group = new_active;
+            self.refresh_visible();
+        }
+        active_changed || choose_all
+    }
+
+    fn source_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        height: f32,
+        mut new_active: Option<usize>,
+    ) -> Option<usize> {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = ROW_GAP;
+            let mut list = egui::ScrollArea::vertical()
+                .id_salt("preview_source_rows")
+                .max_height(height)
+                .min_scrolled_height(height)
+                .auto_shrink([false, false]);
+            if std::mem::take(&mut self.reset_source_scroll) {
+                list = list.vertical_scroll_offset(0.0);
+            }
+            // Draw only the visible subset even when the preview spans hundreds of roots.
+            #[cfg(test)]
+            let mut rendered_rows = Vec::new();
+            let output = list.show_rows(ui, ROW_HEIGHT, self.visible_groups.len(), |ui, rows| {
+                for row in rows {
+                    let index = self.visible_groups[row];
+                    let group = &self.groups[index];
+                    let selected_count = self.selection.group_counts[index];
+                    let mut all =
+                        !group.entries.is_empty() && selected_count == group.entries.len();
+                    let mixed = selected_count > 0 && !all;
+                    let active = self.active_group == Some(index);
+                    let row = ui.push_id(index, |ui| {
+                        review_row(ui, |ui| {
+                            let checkbox = ui.add_enabled(
+                                !group.entries.is_empty(),
+                                egui::Checkbox::new(&mut all, "").indeterminate(mixed),
+                            );
+                            checkbox.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::Checkbox,
+                                    ui.is_enabled() && !group.entries.is_empty(),
+                                    all,
+                                    format!(
+                                        "Select all {} listed files from {}",
+                                        group.entries.len(),
+                                        group.name
+                                    ),
+                                )
+                            });
+                            #[cfg(test)]
+                            record_rect(ui.ctx(), "cleaner_group", index, checkbox.rect);
+                            if checkbox.changed() {
+                                for &entry in &group.entries {
+                                    self.selection.set(
+                                        entry,
+                                        all,
+                                        &self.preview,
+                                        &self.entry_groups,
+                                    );
+                                }
+                            }
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width());
+                                let title = RichText::new(&group.name).strong().color(if active {
+                                    TEAL
+                                } else {
+                                    ui.visuals().text_color()
+                                });
+                                let choose = ui.add(
+                                    egui::Label::new(title)
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                );
+                                choose.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::SelectableLabel,
+                                        ui.is_enabled(),
+                                        active,
+                                        &group.name,
+                                    )
+                                });
+                                if choose
+                                    .on_hover_text(format!(
+                                        "{}\n{}",
+                                        group.path.display(),
+                                        kind_help(group.kind)
+                                    ))
+                                    .clicked()
+                                {
+                                    new_active = if active { None } else { Some(index) };
+                                }
+                                let details = group_description(group);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&details).small().color(if group.partial {
+                                            AMBER
+                                        } else {
+                                            MUTED
+                                        }),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(details);
+                            });
+                        })
+                    });
+                    #[cfg(test)]
+                    rendered_rows.push((index, row.inner.rect));
+                    line_after(ui, row.inner.rect);
+                }
+            });
+            #[cfg(test)]
+            record_viewport(
+                ui.ctx(),
+                "cleaner_source_list",
+                output.inner_rect,
+                rendered_rows,
+            );
+            #[cfg(not(test))]
+            let _ = output;
+        });
+        new_active
+    }
+
+    fn files(&mut self, ui: &mut egui::Ui, wide: bool) {
+        let mut filter_changed = false;
+        let mut select_visible = false;
+        ui.horizontal(|ui| {
+            if wide {
+                ui.label(RichText::new("Review files").size(16.0).strong());
+            } else {
+                let label = self
+                    .active_group
+                    .map_or("All sources", |index| self.groups[index].name.as_str());
+                let menu = ui
+                    .add_sized(
+                        egui::vec2(166.0, CONTROL_HEIGHT),
+                        control_button(label).right_text("▾").truncate(),
+                    )
+                    .on_hover_text(label);
+                egui::Popup::menu(&menu)
+                    .width(300.0)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        let limit = (ui.ctx().content_rect().height() * 0.45).min(320.0);
+                        if self.source_picker(ui, limit) {
+                            ui.close();
+                        }
+                    });
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                select_visible = ui
+                    .add_enabled(!self.visible.is_empty(), control_button("Select visible"))
+                    .on_hover_text("Select every file matching the chosen source and filter.")
+                    .clicked();
+                ui.label(
+                    RichText::new(format!("{} shown", self.visible.len()))
+                        .small()
+                        .color(MUTED),
+                );
+                let width = ui.available_width().clamp(0.0, 380.0);
+                let search = control_text_edit(ui, &mut self.filter)
+                    .desired_width(width)
+                    .hint_text("Filter by filename, path or source");
+                filter_changed = ui.add(search).changed();
+            });
+        });
+        if filter_changed {
+            self.refresh_visible();
+        }
+        if select_visible {
+            for &index in &self.visible {
+                self.selection
+                    .set(index, true, &self.preview, &self.entry_groups);
+            }
+        }
+        if self.visible.is_empty() {
+            ui.label(RichText::new(self.empty_message()).color(MUTED));
+            ui.set_min_height(ui.available_height());
+            return;
+        }
+        let height = ui.available_height().max(0.0);
+        ui.spacing_mut().item_spacing.y = ROW_GAP;
+        let mut list = egui::ScrollArea::vertical()
+            .id_salt("cleanup_candidates")
+            .max_height(height)
+            .min_scrolled_height(height)
+            .auto_shrink([false, false]);
+        if std::mem::take(&mut self.reset_file_scroll) {
+            list = list.vertical_scroll_offset(0.0);
+        }
+        let now = SystemTime::now();
+        #[cfg(test)]
+        let mut rendered_rows = Vec::new();
+        let output = list.show_rows(ui, ROW_HEIGHT, self.visible.len(), |ui, rows| {
+            for row in rows {
+                let index = self.visible[row];
+                let entry = &self.preview.entries[index];
+                let was_selected = self.selection.indices.contains(&index);
+                let mut selected = was_selected;
+                let response = ui.push_id(index, |ui| {
+                    review_row(ui, |ui| {
+                        let checkbox = ui.checkbox(&mut selected, "");
+                        checkbox.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::Checkbox,
+                                ui.is_enabled(),
+                                selected,
+                                format!("Select {}", entry.path.display()),
+                            )
+                        });
+                        #[cfg(test)]
+                        record_rect(ui.ctx(), "cleaner_entry", index, checkbox.rect);
+                        let (left, right) = (ui.available_width() - 100.0, 91.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(left.max(0.0));
+                            let name = entry
+                                .path
+                                .file_name()
+                                .unwrap_or(entry.path.as_os_str())
+                                .to_string_lossy();
+                            if ui
+                                .add(
+                                    egui::Label::new(RichText::new(name).strong())
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(entry.path.to_string_lossy())
+                                .clicked()
+                            {
+                                selected = !selected;
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(entry.path.to_string_lossy())
+                                        .small()
+                                        .color(MUTED),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(entry.path.to_string_lossy());
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(right);
+                            ui.label(RichText::new(format_bytes(entry.bytes)));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} days old",
+                                    days_old(now, entry.modified)
+                                ))
+                                .small()
+                                .color(MUTED),
+                            );
+                        });
+                    })
+                });
+                if selected != was_selected {
+                    self.selection
+                        .set(index, selected, &self.preview, &self.entry_groups);
+                }
+                #[cfg(test)]
+                rendered_rows.push((index, response.inner.rect));
+                line_after(ui, response.inner.rect);
+            }
+        });
+        #[cfg(test)]
+        record_viewport(
+            ui.ctx(),
+            "cleaner_file_list",
+            output.inner_rect,
+            rendered_rows,
+        );
+        #[cfg(not(test))]
+        let _ = output;
+    }
+
+    fn empty_message(&self) -> &'static str {
+        if self.preview.entries.is_empty() {
+            "No eligible files were listed in these locations."
+        } else if self.filter.is_empty() {
+            "No eligible files were listed for this source."
+        } else {
+            "No files match this filter."
+        }
+    }
+
+    fn refresh_visible(&mut self) {
+        let filter = self.filter.to_lowercase();
+        let matches = |index: &usize| self.file_search[*index].contains(&filter);
+        self.visible = if let Some(group) = self.active_group {
+            self.groups[group]
+                .entries
+                .iter()
+                .copied()
+                .filter(matches)
+                .collect()
+        } else {
+            (0..self.preview.entries.len()).filter(matches).collect()
+        };
+        self.reset_file_scroll = true;
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        ui.painter().rect_filled(rect, 9.0, SURFACE);
+        let mut footer = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("review_footer")
+                .max_rect(rect.shrink2(egui::vec2(12.0, 8.0)))
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        {
+            let ui = &mut footer;
+            let has_selection = !self.selection.indices.is_empty();
+            let review = control_button(RichText::new("Review deletion…").strong().color(AMBER));
+            if ui.add_enabled(has_selection, review).clicked() {
+                let mut indices: Vec<_> = self.selection.indices.iter().copied().collect();
+                indices.sort_unstable();
+                let kinds = KINDS
+                    .into_iter()
+                    .skip(1)
+                    .filter(|kind| {
+                        indices
+                            .iter()
+                            .any(|&index| self.preview.entries[index].kind == *kind)
+                    })
+                    .collect();
+                self.confirmation = Some(Confirmation { indices, kinds });
+            }
+            if ui
+                .add_enabled(has_selection, control_button("Clear selection"))
+                .clicked()
+            {
+                self.selection.indices.clear();
+                self.selection.bytes = 0;
+                self.selection.group_counts.fill(0);
+                ui.ctx().request_repaint();
+            }
+        }
+        footer.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} selected · {}",
+                    self.selection.indices.len(),
+                    review_bytes(self.selection.bytes)
+                ))
+                .strong(),
+            );
+        });
+    }
+
+    fn details(&mut self, ctx: &egui::Context) {
+        egui::Window::new("Preview details")
+            .open(&mut self.show_details)
+            .default_width(500.0)
+            .show(ctx, |ui| {
+                if self.preview.cancelled {
+                    ui.colored_label(AMBER, "The scan was cancelled. The preview is partial.");
+                }
+                if self.preview.truncated {
+                    ui.colored_label(
+                        AMBER,
+                        "The preview reached its limit. You can select the files listed.",
+                    );
+                }
+                if !self.preview.incomplete_targets.is_empty() {
+                    ui.label(format!(
+                        "{} sources have partial results.",
+                        self.preview.incomplete_targets.len()
+                    ));
+                }
+                if !self.preview.issues.is_empty() {
+                    ui.label(format!(
+                        "{} files or folders could not be checked.",
+                        self.preview.issues.len()
+                    ));
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for issue in &self.preview.issues {
+                                ui.label(RichText::new(issue).small().color(MUTED));
+                            }
+                        });
+                }
+            });
+    }
+
+    fn confirm(&mut self, ctx: &egui::Context) -> Option<Vec<usize>> {
+        let confirmation = self.confirmation.as_ref()?;
+        let count = confirmation.indices.len();
+        let mut delete = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("confirm_cleanup")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 580.0));
+            ui.label(RichText::new("Permanently delete selected files?").size(23.0).strong());
+            ui.label(RichText::new(format!("{count} files · {} of logical file data", review_bytes(self.selection.bytes))).color(AMBER));
+            ui.label("These files will be removed directly. They will bypass the Recycle Bin and Trash. The cleaner rechecks each file and skips files that changed or became unsafe.");
+            if !confirmation.kinds.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Close the affected applications before deleting their caches.").color(AMBER));
+                egui::ScrollArea::vertical().id_salt("cleanup_effects").max_height(90.0).show(ui, |ui| {
+                    for &kind in &confirmation.kinds { ui.label(RichText::new(kind_help(kind)).small().color(MUTED)); }
+                });
+            }
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().id_salt("cleanup_confirmation_files")
+                .max_height((ctx.content_rect().height() * 0.22).clamp(80.0, 190.0))
+                .show_rows(ui, 22.0, count, |ui, rows| {
+                    for row in rows {
+                        let entry = &self.preview.entries[confirmation.indices[row]];
+                        ui.add_sized(egui::vec2(ui.available_width(), 22.0), egui::Label::new(RichText::new(entry.path.to_string_lossy()).small()).truncate())
+                            .on_hover_text(entry.path.to_string_lossy());
+                    }
+                });
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                cancel = ui.add(control_button("Keep files")).clicked();
+                delete = ui.add_enabled(count > 0, control_button(RichText::new(format!("Delete {count} files permanently"))
+                    .color(Color32::from_rgb(45, 28, 9)).strong()).fill(AMBER)).clicked();
+            });
+        });
+        if delete {
+            return self
+                .confirmation
+                .take()
+                .map(|confirmation| confirmation.indices);
+        }
+        if cancel || modal.should_close() {
+            self.confirmation = None;
+        }
+        None
+    }
+}
+
+impl Selection {
+    fn set(
+        &mut self,
+        index: usize,
+        selected: bool,
+        preview: &CleanupPreview,
+        groups: &[Option<usize>],
+    ) {
+        let bytes = u128::from(preview.entries[index].bytes);
+        if selected && self.indices.insert(index) {
+            self.bytes += bytes;
+            if let Some(group) = groups[index] {
+                self.group_counts[group] += 1;
+            }
+        } else if !selected && self.indices.remove(&index) {
+            self.bytes -= bytes;
+            if let Some(group) = groups[index] {
+                self.group_counts[group] -= 1;
+            }
+        }
+    }
+}
+
+fn control_button(text: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(text).min_size(egui::vec2(0.0, CONTROL_HEIGHT))
+}
+
+fn review_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL)
+        .corner_radius(10)
+        .inner_margin(10)
+}
+
+fn pane_ui(parent: &mut egui::Ui, id: &str, rect: egui::Rect) -> egui::Ui {
+    let mut child = parent.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(parent.clip_rect().intersect(rect));
+    child
+}
+
+fn review_row(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ROW_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_height(ROW_HEIGHT);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            contents(ui);
+        },
+    )
+    .response
+}
+
+fn line_after(ui: &egui::Ui, row: egui::Rect) {
+    ui.painter().hline(
+        row.x_range(),
+        row.bottom() + ROW_GAP * 0.5,
+        egui::Stroke::new(1.0_f32, SURFACE),
+    );
+}
+
+fn days_old(now: SystemTime, modified: SystemTime) -> u64 {
+    now.duration_since(modified).unwrap_or_default().as_secs() / 86_400
+}
+
+fn review_bytes(bytes: u128) -> String {
+    format_bytes(bytes.min(u128::from(u64::MAX)) as u64)
+}
+
+fn group_description(group: &PreviewGroup) -> String {
+    let age = match group.age_days {
+        Some((youngest, oldest)) if youngest == oldest => format!(" · {youngest} days old"),
+        Some((youngest, oldest)) => format!(" · {youngest}–{oldest} days old"),
+        None => String::new(),
+    };
+    let partial = if group.partial { " · partial" } else { "" };
+    format!(
+        "{} listed files · {}{partial}{age}",
+        group.entries.len(),
+        review_bytes(group.bytes)
+    )
+}
+
+#[cfg(test)]
+fn record_rect(ctx: &egui::Context, kind: &str, index: usize, rect: egui::Rect) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new((kind, index)), rect));
+}
+
+#[cfg(test)]
+fn record_viewport(
+    ctx: &egui::Context,
+    kind: &str,
+    rect: egui::Rect,
+    rows: Vec<(usize, egui::Rect)>,
+) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(kind), (rect, rows)));
 }
 
 fn kind_name(kind: TargetKind) -> &'static str {
@@ -807,70 +1232,6 @@ fn kind_help(kind: TargetKind) -> &'static str {
     }
 }
 
-fn preview_groups(targets: &[CleanupTarget], preview: &CleanupPreview) -> Vec<PreviewGroup> {
-    let mut groups: Vec<_> = targets
-        .iter()
-        .map(|target| {
-            let mut group = PreviewGroup {
-                name: target.name.clone(),
-                path: target.path.clone(),
-                kind: target.kind,
-                entries: Vec::new(),
-                bytes: 0,
-                age_days: None,
-                partial: preview.incomplete_targets.contains(&target.path),
-            };
-            for (index, entry) in preview.entries.iter().enumerate() {
-                if entry.kind != target.kind
-                    || entry.target_name != target.name
-                    || !entry.path.starts_with(&target.path)
-                {
-                    continue;
-                }
-                group.entries.push(index);
-                group.bytes = group.bytes.saturating_add(entry.bytes);
-                let age = entry.modified.elapsed().unwrap_or_default().as_secs() / 86_400;
-                group.age_days = Some(group.age_days.map_or((age, age), |(youngest, oldest)| {
-                    (youngest.min(age), oldest.max(age))
-                }));
-            }
-            group
-        })
-        .collect();
-    groups.sort_by(|left, right| {
-        right
-            .bytes
-            .cmp(&left.bytes)
-            .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.path.cmp(&right.path))
-    });
-    groups
-}
-
-fn matching_entries(
-    preview: &CleanupPreview,
-    filter: &str,
-    group: Option<&PreviewGroup>,
-) -> Vec<usize> {
-    let filter = filter.to_lowercase();
-    preview
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(index, entry)| {
-            group.is_none_or(|group| group.entries.binary_search(index).is_ok())
-                && (filter.is_empty()
-                    || entry
-                        .path
-                        .to_string_lossy()
-                        .to_lowercase()
-                        .contains(&filter)
-                    || entry.target_name.to_lowercase().contains(&filter))
-        })
-        .map(|(index, _)| index)
-        .collect()
-}
-
 fn issues(ui: &mut egui::Ui, title: &str, entries: &[String]) {
     if entries.is_empty() {
         return;
@@ -889,8 +1250,10 @@ fn issues(ui: &mut egui::Ui, title: &str, entries: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::time::SystemTime;
+
+    const WIDE: Vec2 = Vec2::new(1073.0, 707.0);
+    const COMPACT: Vec2 = Vec2::new(790.0, 540.0);
 
     struct Fixture(PathBuf);
 
@@ -917,23 +1280,98 @@ mod tests {
                 ],
                 ..Default::default()
             };
-            let groups = preview_groups(&targets, &preview);
-            CleanerUi {
-                targets: Some(targets),
-                chosen_targets: HashSet::from([0]),
-                preview: Some(preview),
-                visible: vec![0, 1],
-                groups,
-                sources_open: false,
-                ..Default::default()
+            make_state(targets, preview)
+        }
+
+        fn large_state(&self) -> CleanerUi {
+            let mut targets = Vec::new();
+            let mut entries = Vec::new();
+            for index in 0..250 {
+                let name = format!("Fixture cache {index:03}");
+                let path = self.0.join(format!("source-{index:03}"));
+                std::fs::create_dir(&path).unwrap();
+                let mut target = cleaner::fixture_target(path.clone());
+                target.name = name.clone();
+                target.kind = TargetKind::BrowserCache;
+                let mut template = cleaner::fixture_entry(path.join("template.tmp"), 1024);
+                template.target_name = name;
+                template.kind = target.kind;
+                for file in 0..80 {
+                    let mut entry = template.clone();
+                    entry.path = path.join(format!("file-{file:03}.tmp"));
+                    entries.push(entry);
+                }
+                targets.push(target);
             }
+            make_state(
+                targets,
+                CleanupPreview {
+                    entries,
+                    ..Default::default()
+                },
+            )
         }
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            std::fs::remove_dir(&self.0).unwrap();
+            std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    fn make_state(targets: Vec<CleanupTarget>, preview: CleanupPreview) -> CleanerUi {
+        CleanerUi {
+            chosen_targets: (0..targets.len()).collect(),
+            review: Some(Box::new(Review::new(&targets, preview))),
+            targets: Some(targets),
+            ..Default::default()
+        }
+    }
+
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| {
+            style.animation_time = 0.0;
+            style.spacing.item_spacing = Vec2::new(9.0, 9.0);
+            style.spacing.interact_size.y = CONTROL_HEIGHT;
+            style.spacing.button_padding = Vec2::new(12.0, 7.0);
+            style
+                .text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+        });
+        ctx
+    }
+
+    fn draw_at(
+        ctx: &egui::Context,
+        cleaner: &mut CleanerUi,
+        size: Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::top("fixture_commands")
+                    .exact_size(58.0)
+                    .show_inside(ui, |_| {});
+                egui::Panel::bottom("fixture_status")
+                    .exact_size(40.0)
+                    .show_inside(ui, |_| {});
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 10)))
+                    .show_inside(ui, |ui| cleaner.show(ui));
+            },
+        )
     }
 
     fn draw(
@@ -941,29 +1379,21 @@ mod tests {
         cleaner: &mut CleanerUi,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
-        ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    Vec2::new(1000.0, 900.0),
-                )),
-                events,
-                ..Default::default()
-            },
-            |ui| cleaner.show(ui),
-        )
+        draw_at(ctx, cleaner, WIDE, events)
     }
 
-    fn click(
+    fn click_at(
         ctx: &egui::Context,
         cleaner: &mut CleanerUi,
+        size: Vec2,
         position: egui::Pos2,
     ) -> egui::FullOutput {
         let mut output = None;
         for pressed in [true, false] {
-            output = Some(draw(
+            output = Some(draw_at(
                 ctx,
                 cleaner,
+                size,
                 vec![
                     egui::Event::PointerMoved(position),
                     egui::Event::PointerButton {
@@ -976,6 +1406,14 @@ mod tests {
             ));
         }
         output.unwrap()
+    }
+
+    fn click(
+        ctx: &egui::Context,
+        cleaner: &mut CleanerUi,
+        position: egui::Pos2,
+    ) -> egui::FullOutput {
+        click_at(ctx, cleaner, WIDE, position)
     }
 
     fn recorded_checkbox(ctx: &egui::Context, kind: &str, index: usize) -> egui::Pos2 {
@@ -1001,16 +1439,32 @@ mod tests {
         output.shapes.iter().any(|shape| matches!(&shape.shape, egui::epaint::Shape::Text(shape) if shape.galley.text() == text))
     }
 
+    type Viewport = (egui::Rect, Vec<(usize, egui::Rect)>);
+
+    fn viewport(ctx: &egui::Context, id: &str) -> Viewport {
+        ctx.data(|data| data.get_temp(egui::Id::new(id))).unwrap()
+    }
+
     #[test]
     fn checkbox_updates_total_immediately_and_modal_cancel_allows_reselection() {
         let fixture = Fixture::new();
         let mut cleaner = fixture.state();
-        let ctx = egui::Context::default();
+        let ctx = context();
         draw(&ctx, &mut cleaner, Vec::new());
-        assert!(cleaner.selected.is_empty());
+        assert!(
+            cleaner
+                .review
+                .as_ref()
+                .unwrap()
+                .selection
+                .indices
+                .is_empty()
+        );
         let first = recorded_checkbox(&ctx, "cleaner_entry", 0);
         let output = click(&ctx, &mut cleaner, first);
-        assert_eq!(cleaner.selected, HashSet::from([0]));
+        let review = cleaner.review.as_ref().unwrap();
+        assert_eq!(review.selection.indices, HashSet::from([0]));
+        assert_eq!(review.selection.group_counts, vec![1]);
         assert!(has_text(
             &output,
             &format!("1 selected · {}", format_bytes(1024))
@@ -1018,45 +1472,72 @@ mod tests {
 
         let review = text_position(&output, "Review deletion…");
         click(&ctx, &mut cleaner, review);
-        assert!(cleaner.confirmation);
+        assert!(cleaner.review.as_ref().unwrap().confirmation.is_some());
         let output = draw(&ctx, &mut cleaner, Vec::new());
         assert!(has_text(&output, "Permanently delete selected files?"));
         let keep = text_position(&output, "Keep files");
         click(&ctx, &mut cleaner, keep);
-        assert!(!cleaner.confirmation);
+        assert!(cleaner.review.as_ref().unwrap().confirmation.is_none());
         assert!(cleaner.job.is_none());
         draw(&ctx, &mut cleaner, Vec::new());
         click(&ctx, &mut cleaner, first);
-        assert!(cleaner.selected.is_empty());
+        assert!(
+            cleaner
+                .review
+                .as_ref()
+                .unwrap()
+                .selection
+                .indices
+                .is_empty()
+        );
         let second = recorded_checkbox(&ctx, "cleaner_entry", 1);
         let output = click(&ctx, &mut cleaner, second);
-        assert_eq!(cleaner.selected, HashSet::from([1]));
+        assert_eq!(
+            cleaner.review.as_ref().unwrap().selection.indices,
+            HashSet::from([1])
+        );
         assert!(has_text(
             &output,
             &format!("1 selected · {}", format_bytes(2048))
         ));
+        let clear = text_position(&output, "Clear selection");
+        let output = click(&ctx, &mut cleaner, clear);
+        let selection = &cleaner.review.as_ref().unwrap().selection;
+        assert!(selection.indices.is_empty());
+        assert_eq!(selection.group_counts, vec![0]);
+        assert!(has_text(&output, "0 selected · 0 B"));
         assert!(cleaner.job.is_none());
         assert!(std::fs::read_dir(&fixture.0).unwrap().next().is_none());
     }
 
     #[test]
-    fn changing_locations_invalidates_preview_selection_and_confirmation() {
+    fn changing_locations_invalidates_preview_only_when_selection_changes() {
         let fixture = Fixture::new();
         let mut cleaner = fixture.state();
-        cleaner.selected.insert(0);
-        cleaner.sources_open = true;
-        let ctx = egui::Context::default();
+        let ctx = context();
+        let output = draw(&ctx, &mut cleaner, Vec::new());
+        let locations = text_position(&output, "Change locations");
+        click(&ctx, &mut cleaner, locations);
+        let output = draw(&ctx, &mut cleaner, Vec::new());
+        assert!(cleaner.review.is_some());
+        assert!(cleaner.sources_open);
+
+        let back = text_position(&output, "Back to review");
+        click(&ctx, &mut cleaner, back);
+        let output = draw(&ctx, &mut cleaner, Vec::new());
+        assert!(cleaner.review.is_some());
+        assert!(!cleaner.sources_open);
+
+        let locations = text_position(&output, "Change locations");
+        click(&ctx, &mut cleaner, locations);
         draw(&ctx, &mut cleaner, Vec::new());
         let target = recorded_checkbox(&ctx, "cleaner_target", 0);
         click(&ctx, &mut cleaner, target);
         assert!(cleaner.chosen_targets.is_empty());
-        assert!(cleaner.preview.is_none());
-        assert!(cleaner.selected.is_empty());
-        assert!(!cleaner.confirmation);
-        assert!(cleaner.visible.is_empty());
+        assert!(cleaner.review.is_none());
         click(&ctx, &mut cleaner, target);
         assert_eq!(cleaner.chosen_targets, HashSet::from([0]));
-        assert!(cleaner.preview.is_none());
+        assert!(cleaner.review.is_none());
         assert!(cleaner.job.is_none());
     }
 
@@ -1065,13 +1546,12 @@ mod tests {
         let fixture = Fixture::new();
         let path = fixture.0.join("preserved-change.tmp");
         let mut cleaner = fixture.state();
-        cleaner.preview = None;
+        cleaner.review = None;
         cleaner.report = Some(CleanupReport {
             retained_files: vec![path.clone()],
             ..Default::default()
         });
-        let ctx = egui::Context::default();
-        let output = draw(&ctx, &mut cleaner, Vec::new());
+        let output = draw(&context(), &mut cleaner, Vec::new());
         assert!(has_text(&output, "Cleanup stopped"));
         assert!(has_text(
             &output,
@@ -1085,30 +1565,35 @@ mod tests {
     #[test]
     fn optional_cache_sources_and_group_selection_require_explicit_actions() {
         let fixture = Fixture::new();
+        let cache_dir = Fixture::new();
         let temporary = cleaner::fixture_target(fixture.0.clone());
-        let mut cache = temporary.clone();
-        cache.name = "Chrome · Profile 1 · Code cache".into();
+        let mut cache = cleaner::fixture_target(cache_dir.0.clone());
+        cache.name = "Chrome code cache".into();
         cache.kind = TargetKind::BrowserCache;
         cache.recursive = true;
         cache.default_selected = false;
         let targets = vec![temporary, cache.clone()];
-        let mut first = cleaner::fixture_entry(fixture.0.join("first.tmp"), 1024);
-        first.target_name = targets[0].name.clone();
-        let mut second = cleaner::fixture_entry(fixture.0.join("second.cache"), 2048);
+        let first = cleaner::fixture_entry(fixture.0.join("first.tmp"), 1024);
+        let mut second = cleaner::fixture_entry(cache_dir.0.join("second.cache"), 2048);
         second.target_name = cache.name.clone();
         second.kind = TargetKind::BrowserCache;
-        let preview = CleanupPreview {
-            entries: vec![first, second],
-            ..Default::default()
-        };
-        let groups = preview_groups(&targets, &preview);
-        assert_eq!(groups[0].name, cache.name);
-        assert_eq!(groups[0].bytes, 2048);
-        assert_eq!(groups[0].entries, vec![1]);
-        assert_eq!(matching_entries(&preview, "Profile 1", None), vec![1]);
+        let mut review = Review::new(
+            &targets,
+            CleanupPreview {
+                entries: vec![first, second],
+                ..Default::default()
+            },
+        );
+        assert_eq!(review.groups[0].name, cache.name);
+        assert_eq!(review.groups[0].bytes, 2048);
+        assert_eq!(review.groups[0].entries, vec![1]);
+        review.filter = "CHROME CODE".into();
+        review.refresh_visible();
+        assert_eq!(review.visible, vec![1]);
+        review.filter.clear();
+        review.refresh_visible();
 
-        let ctx = egui::Context::default();
-        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let ctx = context();
         let (sender, receiver) = mpsc::channel();
         let mut cleaner = CleanerUi {
             discovery: Some(receiver),
@@ -1117,7 +1602,7 @@ mod tests {
         sender.send(targets).unwrap();
         draw(&ctx, &mut cleaner, Vec::new());
         assert_eq!(cleaner.chosen_targets, HashSet::from([0]));
-        assert!(cleaner.selected.is_empty());
+        assert!(cleaner.review.is_none());
         let cache_category = ctx
             .data(|data| {
                 data.get_temp::<egui::Rect>(egui::Id::new(("cleaner_kind", "Browser caches")))
@@ -1125,12 +1610,7 @@ mod tests {
             .unwrap()
             .center();
         click(&ctx, &mut cleaner, cache_category);
-        assert_eq!(
-            cleaner.chosen_targets,
-            HashSet::from([0, 1]),
-            "Cache category position {cache_category:?}"
-        );
-        assert!(cleaner.selected.is_empty());
+        assert_eq!(cleaner.chosen_targets, HashSet::from([0, 1]));
 
         let (sender, receiver) = mpsc::channel();
         cleaner.job = Some(Job {
@@ -1139,22 +1619,33 @@ mod tests {
             deleting: false,
         });
         sender
-            .send(JobResult::Preview(preview, groups))
+            .send(JobResult::Preview(Box::new(review)))
             .ok()
             .unwrap();
         draw(&ctx, &mut cleaner, Vec::new());
         assert!(!cleaner.sources_open);
-        assert!(cleaner.selected.is_empty());
+        assert!(
+            cleaner
+                .review
+                .as_ref()
+                .unwrap()
+                .selection
+                .indices
+                .is_empty()
+        );
         let cache_files = recorded_checkbox(&ctx, "cleaner_group", 0);
         let output = click(&ctx, &mut cleaner, cache_files);
-        assert_eq!(cleaner.selected, HashSet::from([1]));
+        assert_eq!(
+            cleaner.review.as_ref().unwrap().selection.indices,
+            HashSet::from([1])
+        );
         assert!(has_text(
             &output,
             &format!("1 selected · {}", format_bytes(2048))
         ));
         let cache_name = text_position(&output, &cache.name);
         click(&ctx, &mut cleaner, cache_name);
-        assert_eq!(cleaner.visible, vec![1]);
+        assert_eq!(cleaner.review.as_ref().unwrap().visible, vec![1]);
         let output = draw(&ctx, &mut cleaner, Vec::new());
         let review = text_position(&output, "Review deletion…");
         click(&ctx, &mut cleaner, review);
@@ -1170,21 +1661,214 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_empty_source_is_reported_as_partial() {
+    fn incomplete_empty_source_and_scan_issues_remain_accessible() {
         let fixture = Fixture::new();
         let target = cleaner::fixture_target(fixture.0.clone());
         let preview = CleanupPreview {
             incomplete_targets: vec![target.path.clone()],
+            issues: vec!["Fixture read error".into()],
             ..Default::default()
         };
-        let groups = preview_groups(&[target], &preview);
-        assert!(groups[0].partial);
-        assert!(groups[0].entries.is_empty());
-        let mut cleaner = fixture.state();
-        cleaner.sources_open = false;
-        cleaner.preview = Some(preview);
-        cleaner.groups = groups;
-        let output = draw(&egui::Context::default(), &mut cleaner, Vec::new());
+        let mut cleaner = make_state(vec![target], preview);
+        let group = &cleaner.review.as_ref().unwrap().groups[0];
+        assert!(group.partial && group.entries.is_empty());
+        let ctx = context();
+        let output = draw(&ctx, &mut cleaner, Vec::new());
         assert!(has_text(&output, "0 listed files · 0 B · partial"));
+        assert!(has_text(
+            &output,
+            "No eligible files were listed in these locations."
+        ));
+        let details = text_position(&output, "Partial preview");
+        click(&ctx, &mut cleaner, details);
+        let output = draw(&ctx, &mut cleaner, Vec::new());
+        assert!(has_text(&output, "Fixture read error"));
+    }
+
+    #[test]
+    fn compact_source_picker_filters_files_and_keeps_review_reachable() {
+        let fixture = Fixture::new();
+        let mut cleaner = fixture.state();
+        let ctx = context();
+        let output = draw_at(&ctx, &mut cleaner, COMPACT, Vec::new());
+        let menu = text_position(&output, "All sources");
+        click_at(&ctx, &mut cleaner, COMPACT, menu);
+        let output = draw_at(&ctx, &mut cleaner, COMPACT, Vec::new());
+        let group = cleaner.review.as_ref().unwrap().groups[0].name.clone();
+        let source = text_position(&output, &group);
+        click_at(&ctx, &mut cleaner, COMPACT, source);
+        assert_eq!(cleaner.review.as_ref().unwrap().active_group, Some(0));
+
+        let output = draw_at(&ctx, &mut cleaner, COMPACT, Vec::new());
+        let filter = text_position(&output, "Filter by filename, path or source");
+        click_at(&ctx, &mut cleaner, COMPACT, filter);
+        let output = draw_at(
+            &ctx,
+            &mut cleaner,
+            COMPACT,
+            vec![egui::Event::Text("SECOND".into())],
+        );
+        assert_eq!(cleaner.review.as_ref().unwrap().visible, vec![1]);
+        let select = text_position(&output, "Select visible");
+        let output = click_at(&ctx, &mut cleaner, COMPACT, select);
+        assert_eq!(
+            cleaner.review.as_ref().unwrap().selection.indices,
+            HashSet::from([1])
+        );
+        let review = text_position(&output, "Review deletion…");
+        click_at(&ctx, &mut cleaner, COMPACT, review);
+        let output = draw_at(&ctx, &mut cleaner, COMPACT, Vec::new());
+        let keep = text_position(&output, "Keep files");
+        click_at(&ctx, &mut cleaner, COMPACT, keep);
+        assert!(cleaner.review.as_ref().unwrap().confirmation.is_none());
+        assert!(cleaner.job.is_none());
+    }
+
+    #[test]
+    fn nested_sources_only_count_entries_scanned_from_their_root() {
+        let fixture = Fixture::new();
+        let nested = fixture.0.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let mut outer_target = cleaner::fixture_target(fixture.0.clone());
+        let mut inner_target = cleaner::fixture_target(nested.clone());
+        outer_target.name = "Same cache name".into();
+        inner_target.name = outer_target.name.clone();
+
+        let mut outer_entry = cleaner::fixture_entry(fixture.0.join("outer.tmp"), 1024);
+        outer_entry.path = nested.join("outer.tmp");
+        outer_entry.target_name = outer_target.name.clone();
+        let mut inner_entry = cleaner::fixture_entry(nested.join("inner.tmp"), 2048);
+        inner_entry.target_name = inner_target.name.clone();
+
+        let review = Review::new(
+            &[outer_target, inner_target],
+            CleanupPreview {
+                entries: vec![outer_entry, inner_entry],
+                ..Default::default()
+            },
+        );
+        assert_eq!(review.groups[0].path, nested);
+        assert_eq!(review.groups[0].entries, vec![1]);
+        assert_eq!(review.groups[1].entries, vec![0]);
+        assert_eq!(review.total_bytes, 3072);
+    }
+
+    fn assert_fixed_stride(view: &Viewport, minimum: usize) -> usize {
+        let (clip, rows) = view;
+        assert!(rows.len() <= 16, "virtualized row count: {}", rows.len());
+        let full = rows
+            .iter()
+            .filter(|(_, row)| clip.expand(0.5).contains_rect(*row))
+            .count();
+        assert!(
+            full >= minimum,
+            "only {full} fully visible rows within {clip:?}, rows: {rows:?}"
+        );
+        for pair in rows.windows(2) {
+            let stride = pair[1].1.center().y - pair[0].1.center().y;
+            assert!(
+                (stride - ROW_HEIGHT - ROW_GAP).abs() <= 0.5,
+                "row stride was {stride}"
+            );
+        }
+        full
+    }
+
+    fn scroll(
+        ctx: &egui::Context,
+        cleaner: &mut CleanerUi,
+        size: Vec2,
+        position: egui::Pos2,
+        amount: f32,
+    ) {
+        draw_at(
+            ctx,
+            cleaner,
+            size,
+            vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -amount),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ],
+        );
+        for _ in 0..20 {
+            draw_at(ctx, cleaner, size, Vec::new());
+        }
+    }
+
+    #[test]
+    fn review_uses_remaining_height_and_scrolls_each_virtual_list_independently() {
+        let fixture = Fixture::new();
+        let mut cleaner = fixture.large_state();
+        let ctx = context();
+        let output = draw_at(&ctx, &mut cleaner, WIDE, Vec::new());
+        let footer = text_position(&output, "Review deletion…");
+        let wide_files = viewport(&ctx, "cleaner_file_list");
+        let sources = viewport(&ctx, "cleaner_source_list");
+        let wide_count = assert_fixed_stride(&wide_files, 8);
+        let source_count = assert_fixed_stride(&sources, 6);
+        assert!(wide_files.0.width() > sources.0.width() * 2.0);
+        assert!(wide_files.0.bottom() < footer.y);
+        assert!(wide_files.0.bottom() > footer.y - 60.0);
+        assert_eq!(wide_files.1[0].0, 0);
+        assert_eq!(sources.1[0].0, 0);
+
+        scroll(&ctx, &mut cleaner, WIDE, sources.0.center(), 6000.0);
+        let mid_sources = viewport(&ctx, "cleaner_source_list");
+        assert!(mid_sources.1[0].0 > 100 && mid_sources.1[0].0 < 200);
+        assert_fixed_stride(&mid_sources, 5);
+        assert_eq!(viewport(&ctx, "cleaner_file_list").1[0].0, 0);
+
+        scroll(&ctx, &mut cleaner, WIDE, wide_files.0.center(), 440_000.0);
+        let mid_files = viewport(&ctx, "cleaner_file_list");
+        assert!(mid_files.1[0].0 > 7_000 && mid_files.1[0].0 < 13_000);
+        assert_fixed_stride(&mid_files, 7);
+        assert_eq!(
+            viewport(&ctx, "cleaner_source_list").1[0].0,
+            mid_sources.1[0].0
+        );
+        let output = draw_at(&ctx, &mut cleaner, WIDE, Vec::new());
+        assert_eq!(text_position(&output, "Review deletion…"), footer);
+        assert!(
+            cleaner
+                .review
+                .as_ref()
+                .unwrap()
+                .selection
+                .indices
+                .is_empty()
+        );
+
+        let filter = text_position(&output, "Find a source");
+        click_at(&ctx, &mut cleaner, WIDE, filter);
+        draw_at(
+            &ctx,
+            &mut cleaner,
+            WIDE,
+            vec![egui::Event::Text("SOURCE-249".into())],
+        );
+        let output = draw_at(&ctx, &mut cleaner, WIDE, Vec::new());
+        assert_eq!(cleaner.review.as_ref().unwrap().visible_groups, vec![249]);
+        let source = text_position(&output, "Fixture cache 249");
+        click_at(&ctx, &mut cleaner, WIDE, source);
+        let view = cleaner.review.as_ref().unwrap();
+        assert_eq!(view.active_group, Some(249));
+        assert_eq!(view.visible, (19_920..20_000).collect::<Vec<_>>());
+        assert_eq!(viewport(&ctx, "cleaner_file_list").1[0].0, 19_920);
+
+        let ctx = context();
+        let output = draw_at(&ctx, &mut cleaner, COMPACT, Vec::new());
+        let compact_files = viewport(&ctx, "cleaner_file_list");
+        let compact_count = assert_fixed_stride(&compact_files, 5);
+        assert!(compact_files.0.bottom() < text_position(&output, "Review deletion…").y);
+        assert!(compact_files.0.width() > 690.0);
+        assert!(has_text(&output, "Fixture cache 249"));
+        eprintln!(
+            "Fully visible rows: {wide_count} wide files, {source_count} wide sources, {compact_count} compact files"
+        );
     }
 }

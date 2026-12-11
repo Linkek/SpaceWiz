@@ -32,6 +32,9 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
+mod icons;
+pub(crate) use icons::{IconSource, load_icon};
+
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 const SETTINGS_URI: &str = "ms-settings:appsfeatures";
 const STALE: &str =
@@ -149,7 +152,7 @@ impl RegistryKey {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
     Machine,
     User,
@@ -572,7 +575,10 @@ impl Drop for RuntimeApartment {
     }
 }
 
-fn package_app(package: &Package) -> windows::core::Result<Option<InstalledApp>> {
+fn package_app(
+    package: &Package,
+    include_icon: bool,
+) -> windows::core::Result<Option<(InstalledApp, Option<IconSource>)>> {
     if package.IsFramework()?
         || package.IsResourcePackage()?
         || package.IsOptional()?
@@ -596,33 +602,46 @@ fn package_app(package: &Package) -> windows::core::Result<Option<InstalledApp>>
         .map(|name| name.to_string_lossy())
         .unwrap_or_default();
     let version = id.Version()?;
+    let full_name = id.FullName()?.to_string_lossy();
+    let icon = if include_icon {
+        entries
+            .GetAt(0)
+            .and_then(|entry| entry.AppUserModelId())
+            .ok()
+            .map(|app_id| IconSource::package(&full_name, app_id.to_string_lossy()))
+    } else {
+        None
+    };
     let (action, review) = package_action(
         package
             .Status()
             .and_then(|status| status.VerifyIsOK())
             .unwrap_or(false),
     );
-    Ok(Some(InstalledApp {
-        id: format!("msix:{}", id.FullName()?.to_string_lossy()),
-        name: if display.trim().is_empty() {
-            identity_name
-        } else {
-            display
+    Ok(Some((
+        InstalledApp {
+            id: format!("msix:{full_name}"),
+            name: if display.trim().is_empty() {
+                identity_name
+            } else {
+                display
+            },
+            version: format!(
+                "{}.{}.{}.{}",
+                version.Major, version.Minor, version.Build, version.Revision
+            ),
+            publisher: package
+                .PublisherDisplayName()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_default(),
+            source: "Microsoft Store / MSIX".to_owned(),
+            scope: Scope::User.label().to_owned(),
+            size_bytes: None,
+            action,
+            review: review.to_owned(),
         },
-        version: format!(
-            "{}.{}.{}.{}",
-            version.Major, version.Minor, version.Build, version.Revision
-        ),
-        publisher: package
-            .PublisherDisplayName()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_default(),
-        source: "Microsoft Store / MSIX".to_owned(),
-        scope: Scope::User.label().to_owned(),
-        size_bytes: None,
-        action,
-        review: review.to_owned(),
-    }))
+        icon,
+    )))
 }
 
 fn package_action(healthy: bool) -> (ActionKind, &'static str) {
@@ -648,8 +667,13 @@ fn collect_packages(list: &mut Inventory) -> windows::core::Result<()> {
     let cursor = packages.First()?;
     let mut skipped = false;
     while cursor.HasCurrent()? {
-        match package_app(&cursor.Current()?) {
-            Ok(Some(app)) => list.apps.push(app),
+        match package_app(&cursor.Current()?, true) {
+            Ok(Some((app, icon))) => {
+                if let Some(icon) = icon {
+                    list.icons.insert(app.id.clone(), icon);
+                }
+                list.apps.push(app);
+            }
             Ok(None) => {}
             Err(_) => skipped = true,
         }
@@ -702,8 +726,17 @@ fn collect_registry(list: &mut Inventory) {
                     ))
                 {
                     let plan = registration.plan(&subkey, scope);
-                    list.apps
-                        .push(registration.app(&subkey, scope, view_id, &plan));
+                    let app = registration.app(&subkey, scope, view_id, &plan);
+                    let icon = IconSource::desktop(
+                        key.string("DisplayIcon"),
+                        &registration.install_location,
+                        &registration.command,
+                        &registration.name,
+                        registration.msi.then_some(subkey.as_str()),
+                        scope,
+                    );
+                    list.icons.insert(app.id.clone(), icon);
+                    list.apps.push(app);
                 }
             }
         }
@@ -769,7 +802,13 @@ fn uninstall_package(app: &InstalledApp, full_name: &str) -> Result<Outcome, Str
     let package = manager
         .FindPackageByUserSecurityIdPackageFullName(&user, &full_name)
         .map_err(|_| STALE.to_owned())?;
-    if package_app(&package).ok().flatten().as_ref() != Some(app) {
+    if package_app(&package, false)
+        .ok()
+        .flatten()
+        .map(|(current, _)| current)
+        .as_ref()
+        != Some(app)
+    {
         return Err(STALE.to_owned());
     }
     let family = package

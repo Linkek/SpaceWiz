@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod app_icon_cache;
 mod apps_ui;
 mod cache_catalog;
 mod cleaner;
@@ -11,6 +12,8 @@ mod icons;
 mod installed;
 mod treemap;
 mod volumes;
+#[cfg(target_os = "windows")]
+mod windows_wheel;
 
 use std::path::PathBuf;
 

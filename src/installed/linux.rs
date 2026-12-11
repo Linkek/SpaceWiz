@@ -11,6 +11,9 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod icons;
+pub(crate) use icons::{IconSource, load_icon};
+
 const FLATPAK: &str = "/usr/bin/flatpak";
 const SNAP_SOCKET: &str = "/run/snapd.socket";
 const FLATPAK_COLUMNS: &str = "--columns=installation,ref:full,active,name,version,size";
@@ -20,19 +23,49 @@ const SOURCE_SNAP: &str = "Snap";
 
 pub(super) fn inventory() -> Result<Inventory, String> {
     let mut list = Inventory::default();
+    let mut icons = icons::Lookup::new();
     if Path::new(FLATPAK).is_file() {
         match flatpak_apps() {
-            Ok(apps) => list.apps.extend(apps),
+            Ok(apps) => {
+                for app in apps {
+                    if let Some((installation, reference)) = app.id.split_once(':')
+                        && let Some((reference, _)) = reference.split_once(':')
+                        && let Some((_, name)) = flatpak_ref(reference)
+                        && let Some(icon) = icons.flatpak(installation, name)
+                    {
+                        list.icons.insert(app.id.clone(), icon);
+                    }
+                    list.apps.push(app);
+                }
+            }
             Err(error) => list.warnings.push(error),
         }
     }
     if fs::metadata(SNAP_SOCKET).is_ok_and(|metadata| metadata.file_type().is_socket()) {
         match snap_apps() {
-            Ok(apps) => list.apps.extend(apps),
+            Ok(apps) => {
+                for SnapApp {
+                    row: app,
+                    desktop_files,
+                } in apps
+                {
+                    if let Some((name, revision)) = app.id.split_once(':')
+                        && let Some(icon) = icons.snap(name, revision, &desktop_files)
+                    {
+                        list.icons.insert(app.id.clone(), icon);
+                    }
+                    list.apps.push(app);
+                }
+            }
             Err(error) => list.warnings.push(error),
         }
     }
-    list.apps.extend(desktop_apps());
+    for (app, icon) in desktop_apps() {
+        if let Some(icon) = icon.and_then(|value| icons.resolve(&value)) {
+            list.icons.insert(app.id.clone(), icon);
+        }
+        list.apps.push(app);
+    }
     Ok(list)
 }
 
@@ -202,12 +235,32 @@ fn uninstall_flatpak(app: &InstalledApp) -> Result<Outcome, String> {
     )))
 }
 
-fn snap_apps() -> Result<Vec<InstalledApp>, String> {
+struct SnapApp {
+    row: InstalledApp,
+    desktop_files: Vec<PathBuf>,
+}
+
+fn snap_apps() -> Result<Vec<SnapApp>, String> {
     let response = snap_request("/v2/snaps", false)?;
     let snaps = response["result"]
         .as_array()
         .ok_or("Snap did not return an app list.")?;
-    Ok(snaps.iter().filter_map(snap_row).collect())
+    Ok(snaps
+        .iter()
+        .filter_map(|snap| {
+            let app = snap_row(snap)?;
+            let desktop_files = snap["apps"]
+                .as_array()?
+                .iter()
+                .filter_map(snap_desktop_path)
+                .map(Path::to_path_buf)
+                .collect();
+            Some(SnapApp {
+                row: app,
+                desktop_files,
+            })
+        })
+        .collect())
 }
 
 fn snap_row(snap: &Value) -> Option<InstalledApp> {
@@ -220,15 +273,10 @@ fn snap_row(snap: &Value) -> Option<InstalledApp> {
     let revision = snap["revision"].as_str()?;
     if !snap_name_is_valid(package)
         || !valid_ref_component(revision)
-        || !snap["apps"].as_array()?.iter().any(|entry| {
-            entry["daemon"].as_str().is_none_or(str::is_empty)
-                && entry["desktop-file"].as_str().is_some_and(|path| {
-                    Path::new(path).is_absolute()
-                        && Path::new(path)
-                            .extension()
-                            .is_some_and(|ext| ext == "desktop")
-                })
-        })
+        || !snap["apps"]
+            .as_array()?
+            .iter()
+            .any(|entry| snap_desktop_path(entry).is_some())
     {
         return None;
     }
@@ -247,6 +295,14 @@ fn snap_row(snap: &Value) -> Option<InstalledApp> {
             "Snap will remove {package}, including its revisions and Snap data. Snap normally keeps a temporary snapshot."
         ),
     })
+}
+
+fn snap_desktop_path(entry: &Value) -> Option<&Path> {
+    let path = Path::new(entry["desktop-file"].as_str()?);
+    (entry["daemon"].as_str().is_none_or(str::is_empty)
+        && path.is_absolute()
+        && path.extension().is_some_and(|ext| ext == "desktop"))
+    .then_some(path)
 }
 
 fn nonempty(value: &Value) -> Option<&str> {
@@ -319,7 +375,7 @@ fn snap_exchange(mut stream: UnixStream, endpoint: &str, remove: bool) -> Result
 
 fn uninstall_snap(app: &InstalledApp) -> Result<Outcome, String> {
     let current = snap_apps()?;
-    if !current.iter().any(|entry| entry.id == app.id) {
+    if !current.iter().any(|entry| entry.row.id == app.id) {
         return Err("The Snap installation changed. Refresh Apps and review it again.".into());
     }
     let (package, _) = app.id.split_once(':').ok_or("Invalid Snap package.")?;
@@ -364,7 +420,7 @@ fn uninstall_snap(app: &InstalledApp) -> Result<Outcome, String> {
     )))
 }
 
-fn desktop_apps() -> Vec<InstalledApp> {
+fn xdg_data_roots() -> (Option<PathBuf>, Vec<PathBuf>) {
     let home_data = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -372,14 +428,21 @@ fn desktop_apps() -> Vec<InstalledApp> {
     let system_data = env::var_os("XDG_DATA_DIRS")
         .filter(|dirs| !dirs.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    let system_dirs = env::split_paths(&system_data).filter(|path| path.is_absolute());
+    let system_dirs = env::split_paths(&system_data)
+        .filter(|path| path.is_absolute())
+        .collect();
+    (home_data, system_dirs)
+}
+
+fn desktop_apps() -> Vec<(InstalledApp, Option<String>)> {
+    let (home_data, system_dirs) = xdg_data_roots();
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
     let store_available = software_center().is_some();
     for (root, user) in home_data
         .into_iter()
         .map(|path| (path, true))
-        .chain(system_dirs.map(|path| (path, false)))
+        .chain(system_dirs.into_iter().map(|path| (path, false)))
     {
         if root.ends_with("flatpak/exports/share") || root == Path::new("/var/lib/snapd/desktop") {
             continue;
@@ -389,7 +452,7 @@ fn desktop_apps() -> Vec<InstalledApp> {
             if !seen.insert(id.clone()) {
                 return;
             }
-            let Some(name) = desktop_name(path) else {
+            let Some(entry) = desktop_entry(path) else {
                 return;
             };
             let action = if !user && store_available {
@@ -397,22 +460,25 @@ fn desktop_apps() -> Vec<InstalledApp> {
             } else {
                 ActionKind::Unavailable
             };
-            apps.push(InstalledApp {
-                id,
-                name,
-                version: String::new(),
-                publisher: String::new(),
-                source: SOURCE_DESKTOP.into(),
-                scope: if user { "Current user" } else { "System" }.into(),
-                size_bytes: None,
-                action,
-                review: match action {
-                    ActionKind::Manage => {
-                        "Open the system software center to check its removal options.".into()
-                    }
-                    _ => "Use the original installation method to manage this app.".into(),
+            apps.push((
+                InstalledApp {
+                    id,
+                    name: entry.name,
+                    version: String::new(),
+                    publisher: String::new(),
+                    source: SOURCE_DESKTOP.into(),
+                    scope: if user { "Current user" } else { "System" }.into(),
+                    size_bytes: None,
+                    action,
+                    review: match action {
+                        ActionKind::Manage => {
+                            "Open the system software center to check its removal options.".into()
+                        }
+                        _ => "Use the original installation method to manage this app.".into(),
+                    },
                 },
-            });
+                entry.icon,
+            ));
         });
     }
     apps
@@ -444,23 +510,39 @@ fn walk_desktop_entries(
     }
 }
 
-fn desktop_name(path: &Path) -> Option<String> {
-    const LIMIT: u64 = 128 * 1024;
+fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() <= limit) {
+        return None;
+    }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
         .ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > LIMIT {
+    if !metadata.is_file() || metadata.len() > limit {
         return None;
     }
-    let mut data = String::new();
-    file.take(LIMIT + 1).read_to_string(&mut data).ok()?;
-    if data.len() as u64 > LIMIT {
-        return None;
-    }
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= limit).then_some(data)
+}
+
+struct DesktopEntry {
+    name: String,
+    icon: Option<String>,
+}
+
+fn desktop_entry(path: &Path) -> Option<DesktopEntry> {
+    parse_desktop_entry(
+        &String::from_utf8(read_bounded(path, 128 * 1024)?).ok()?,
+        false,
+    )
+}
+
+fn parse_desktop_entry(data: &str, managed: bool) -> Option<DesktopEntry> {
     let mut name = None;
+    let mut icon = None;
     let mut application = false;
     let mut launchable = false;
     let mut in_entry = false;
@@ -473,17 +555,20 @@ fn desktop_name(path: &Path) -> Option<String> {
         } else if in_entry && let Some((key, value)) = line.split_once('=') {
             match key.trim() {
                 "Name" if !value.trim().is_empty() => name = Some(value.trim().to_owned()),
+                "Icon" if !value.trim().is_empty() => {
+                    icon = icons::desktop_icon_value(value.trim())
+                }
                 "Type" => application = value.trim() == "Application",
                 "Exec" if !value.trim().is_empty() => launchable = true,
                 "DBusActivatable" if value.trim() == "true" => launchable = true,
                 "Hidden" | "NoDisplay" if value.trim() == "true" => return None,
-                "X-Flatpak" | "X-SnapInstanceName" => return None,
+                "X-Flatpak" | "X-SnapInstanceName" if !managed => return None,
                 _ => {}
             }
         }
     }
     if application && launchable {
-        name
+        Some(DesktopEntry { name: name?, icon })
     } else {
         None
     }
@@ -502,6 +587,7 @@ fn software_center() -> Option<(&'static str, &'static str)> {
 fn manage_desktop(app: &InstalledApp) -> Result<Outcome, String> {
     let current = desktop_apps()
         .into_iter()
+        .map(|(entry, _)| entry)
         .find(|entry| {
             entry.id == app.id && entry.name == app.name && entry.action == ActionKind::Manage
         })
@@ -570,6 +656,22 @@ mod tests {
         snap["type"] = json!("app");
         snap["apps"][0]["daemon"] = json!("simple");
         assert!(snap_row(&snap).is_none());
+        snap["apps"].as_array_mut().unwrap().push(json!({
+            "desktop-file": "/var/lib/snapd/desktop/applications/photos_ui.desktop"
+        }));
+        assert!(snap_row(&snap).is_some());
+        let desktop_files: Vec<_> = snap["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(snap_desktop_path)
+            .collect();
+        assert_eq!(
+            desktop_files,
+            [Path::new(
+                "/var/lib/snapd/desktop/applications/photos_ui.desktop"
+            )],
+        );
         assert!(!snap_name_is_valid("photos/../core"));
         assert!(!snap_name_is_valid("--purge"));
     }

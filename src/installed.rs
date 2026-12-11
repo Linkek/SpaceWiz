@@ -14,6 +14,8 @@ use macos as backend;
 #[cfg(target_os = "windows")]
 use windows as backend;
 
+pub(crate) use backend::{IconSource, load_icon};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledApp {
     pub id: String,
@@ -37,6 +39,7 @@ pub enum ActionKind {
 #[derive(Default, Debug)]
 pub struct Inventory {
     pub apps: Vec<InstalledApp>,
+    pub icons: std::collections::HashMap<String, IconSource>,
     pub warnings: Vec<String>,
 }
 

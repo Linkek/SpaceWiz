@@ -1,6 +1,6 @@
 [package]
 name = "spacewiz"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 default-run = "spacewiz"
 description = "A native disk-space explorer with a live interactive treemap"
@@ -9,7 +9,8 @@ description = "A native disk-space explorer with a live interactive treemap"
 default = ["desktop"]
 desktop = [
     "dep:eframe", "dep:rfd", "dep:libc", "dep:windows", "dep:windows-sys", "dep:winresource",
-    "dep:serde_json", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation",
+    "dep:serde_json", "dep:image", "dep:resvg",
+    "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-core-graphics",
 ]
 
 [[bin]]
@@ -26,10 +27,17 @@ libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 serde_json = { version = "1", optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+resvg = { version = "0.47", default-features = false, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6.5", optional = true }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSRunningApplication"], optional = true }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "NSRunningApplication", "NSWorkspace", "NSImage", "NSGraphicsContext", "NSImageRep", "objc2-core-graphics",
+], optional = true }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage",
+], optional = true }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "FoundationErrors", "NSArray", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSPathUtilities",
     "NSPropertyList", "NSString", "NSURL",
@@ -38,16 +46,20 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", optional = true, features = [
     "ApplicationModel_Core",
+    "Graphics_Imaging",
     "Management_Deployment",
+    "Storage_Streams",
     "Win32_System_WinRT",
 ] }
 windows-sys = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_Com",
+    "Win32_System_Environment",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

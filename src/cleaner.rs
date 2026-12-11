@@ -60,6 +60,12 @@ pub struct CleanupEntry {
     parents: Arc<Vec<DirectoryStamp>>,
 }
 
+impl CleanupEntry {
+    pub(crate) fn source_path(&self) -> &Path {
+        &self.root.path
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DirectoryIdentity {
     device: u64,

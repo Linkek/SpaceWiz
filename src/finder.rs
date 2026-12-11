@@ -215,9 +215,8 @@ impl Finder {
                     });
                 });
                 let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.term)
+                    crate::app::control_text_edit(ui, &mut self.term)
                         .desired_width(f32::INFINITY)
-                        .margin(egui::Margin::symmetric(10, 7))
                         .hint_text("File or folder name…"),
                 );
                 if self.focus {
