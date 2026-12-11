@@ -46,15 +46,18 @@ fn protected_entries(config: &str) -> Result<Vec<&str>, ()> {
             continue;
         }
         if line.starts_with('[') {
-            in_main = line == "[main]";
+            in_main = line
+                .strip_prefix('[')
+                .and_then(|section| section.strip_suffix(']'))
+                .is_some_and(|section| section.trim().eq_ignore_ascii_case("main"));
             continuing = false;
         } else if in_main {
             if let Some((key, value)) = line.split_once('=') {
                 let key = key.trim();
-                if key == "include" {
+                if key.eq_ignore_ascii_case("include") {
                     return Err(());
                 }
-                continuing = key == "protected_packages";
+                continuing = key.eq_ignore_ascii_case("protected_packages");
                 if continuing {
                     entries.extend(package_specs(value));
                 }

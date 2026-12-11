@@ -23,9 +23,8 @@ const DPKG_REFUSE: &str =
 const DPKG_TARGET_STATUS: &str =
     r"${Package}:${Architecture}\t${Version}\t${db:Status-Eflag} ${db:Status-Status}\n";
 const DPKG_FORMAT: &str = r"${binary:Package}\t${Package}\t${Architecture}\t${Version}\t${Status}\t${Essential}\t${Protected}\t${Installed-Size}\n";
-const RPM_FORMAT: &str = r"package\t%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{INSTALLTIME}\t%{SIZE}\n[%{FILENAMES}\n]";
 const RPM_HEADER: &str =
-    r"%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{INSTALLTIME}\t%{SIZE}\n";
+    "%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{INSTALLTIME}\t%{SIZE}\\n";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Manager {
@@ -141,9 +140,11 @@ pub(super) fn is_safe_launcher(path: &Path) -> bool {
 }
 
 fn system_executable(path: &str) -> bool {
+    let path = Path::new(path);
     fs::metadata(path).is_ok_and(|meta| {
         meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0 && meta.mode() & 0o111 != 0
-    }) && trusted_parents(Path::new(path))
+    }) && trusted_parents(path)
+        && fs::canonicalize(path).is_ok_and(|canonical| trusted_parents(&canonical))
 }
 
 fn trusted_parents(path: &Path) -> bool {
@@ -349,15 +350,9 @@ fn rpm_owners(paths: &Candidates<'_>, owners: &mut Owners) {
     let mut package = None;
     let mut matches = Owners::new();
     let protected = rpm_policy::protected_packages();
+    let format = format!("package\t{RPM_HEADER}[%{{FILENAMES}}\\n]");
     let success = read_lines(
-        &mut command(RPM).args([
-            "--root",
-            "/",
-            "--query",
-            "--all",
-            "--queryformat",
-            RPM_FORMAT,
-        ]),
+        command(RPM).args(["--root", "/", "--query", "--all", "--queryformat", &format]),
         |line| {
             if let Some(fields) = line.strip_prefix("package\t") {
                 package = rpm_package(fields).map(|mut package| {
@@ -422,7 +417,7 @@ fn arch_owners(paths: &Candidates<'_>, owners: &mut Owners) {
         .collect();
     let mut matches = Owners::new();
     let success = read_lines(
-        &mut command(PACMAN).args(["--root", "/", "--query", "--list"]),
+        command(PACMAN).args(["--root", "/", "--query", "--list"]),
         |line| {
             if let Some((name, path)) = line.split_once(' ') {
                 let path = Path::new(path);
