@@ -1,6 +1,6 @@
 [package]
 name = "spacewiz"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 default-run = "spacewiz"
 description = "A native disk-space explorer with a live interactive treemap"
