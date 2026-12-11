@@ -60,10 +60,12 @@ The Astra High repair scopes cover Cleaner and file manager (astra_audit), scann
 
 ## Live indexing and desktop search
 
-- [ ] F32 FindWiz incremental publication, progress and watcher continuity (liveindex).
-- [ ] F33 FindWiz first-run local/network drive picker, search during indexing and progress footer (findui).
-- [ ] F34 Windows notification icon, configurable global shortcut and focus-dismissed search (tray).
-- [ ] F35 SpaceWiz automatic live updates and responsive drive card layout (spacewatch, spacecards).
-- [ ] F36 Shared input styling and end-to-end verification across both apps (planner).
+- [x] F32 FindWiz incremental publication, progress and watcher continuity (liveindex).
+- [x] F33 FindWiz first-run local/network drive picker, search during indexing and progress footer (findui).
+- [x] F34 Windows notification icon, configurable global shortcut and focus-dismissed search (tray).
+- [x] F35 SpaceWiz automatic live updates and responsive drive card layout (spacewatch, spacecards).
+- [x] F36 Shared input styling and end-to-end verification across both apps (planner).
 
-The 36,000-file Windows CLI fixture returned its first searchable batch during initial indexing and observed creation, rename and deletion. The drive grid passed one-, two- and four-column sizing and keyboard tests. Unix volume-boundary checks cover nested mounts and selecting a child mount explicitly. Native notification-area acceptance and full release checks are in progress.
+The 36,000-file Windows CLI fixture returned its first searchable batch during initial indexing and observed creation, rename and deletion. The drive grid passed one-, two- and four-column sizing and keyboard tests. Unix volume-boundary checks cover nested mounts and selecting a child mount explicitly. Windows desktop acceptance covered shortcut conflicts, rebinding, tray startup and shutdown, and search while indexing 18,093 entries across a local directory and an SMB share. Both applications passed native checks on Windows, Linux, Intel Mac and Apple Silicon. The Windows installations were upgraded and opened successfully.
+
+Release verification passed for all 26 public files and their SHA-256 digests. [SpaceWiz native release](https://github.com/Linkek/SpaceWiz/actions/runs/48786889033) · [FindWiz native release](https://github.com/Linkek/FindWiz/actions/runs/48786810327)
