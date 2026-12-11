@@ -56,4 +56,4 @@ The Astra High repair scopes cover Cleaner and file manager (astra_audit), scann
 
 - [x] F30 Packaging research. Three platform reviewers compared native downloads, portable distribution, terminal installers, package-manager updates and managed deployment. Inspection of the shipped Linux GUI confirmed a glibc 2.39 minimum. The proposed release menu gives Windows a direct setup EXE, Linux native DEB/RPM downloads and macOS a universal DMG, alongside shell and PowerShell entry points. Implementation and catalog submissions are pending the user's next development request.
 
-- [ ] F31 Match suite installation options, packaging and README navigation. [Active checklist](suite-install.md)
+- [x] F31 Match suite installation options, packaging and README navigation. [Verification checklist](suite-install.md)
