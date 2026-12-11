@@ -19,7 +19,7 @@
 
 ## Download
 
-Every archive contains the desktop app and the [terminal scanner](#terminal-scanner). Pick yours or browse the [latest release](https://github.com/Linkek/SpaceWiz/releases/latest) for release notes.
+SpaceWiz **0.3.2** includes the desktop app and the [terminal scanner](#terminal-scanner) in every archive. Pick yours or browse the [latest release](https://github.com/Linkek/SpaceWiz/releases/latest) for release notes.
 
 | Your computer | Download | After extracting |
 | --- | --- | --- |
@@ -95,13 +95,17 @@ Open **Preview details** or **Partial preview** to see access issues, cancellati
 
 Search by name or publisher, filter by source or scope, and sort by name or reported size. Installed apps displays native app icons when available and uses an initial when an icon is missing. Some apps lack size metadata or an installation record. Explorer can help find portable apps and measure their files.
 
-Select apps and choose **Review selected…** to see the action for each one. Start each action individually. **Uninstall** can start removal immediately. **Open system manager** hands control to the platform. Refresh the list after an external uninstaller finishes.
+1. **Review one batch.** Select apps and choose **Review selected…**. Check the named apps, their removal methods, installation scopes, and any app-data effects. Confirm with **Uninstall 1 app** or **Uninstall N apps**. Removal can begin immediately after this confirmation.
+2. **Follow the progress.** SpaceWiz starts each authorized uninstall in sequence and advances after confirmed removal. Follow any operating-system or vendor prompts. **Stop after this app** lets the current action finish and skips the remaining apps. A cancellation or failure pauses the batch, where you can choose **Continue** or **End session**.
+3. **Check the result.** A launched external uninstaller stays **Removal unconfirmed** until targeted verification succeeds. SpaceWiz checks periodically, and **Check removal** checks again. Finish or close that uninstaller and acknowledge it before continuing if removal remains unconfirmed. The installed-app inventory refreshes when the session ends.
+
+Entries without a supported direct removal method are marked **Unavailable** and cannot be selected. Reported app size is an estimate, and removal may recover a different amount of disk space.
 
 | System | Where apps come from | Available actions |
 | --- | --- | --- |
-| Windows | Registered desktop apps and current-user Microsoft Store or MSIX apps | Eligible entries use a registered uninstaller or Windows’ current-user removal API. Store removal can delete app-local data. Other entries open Installed apps in Settings. [Windows details](docs/apps-windows-sources.md) |
-| Linux | Flatpak apps, desktop Snaps, and visible desktop launchers | Flatpak and Snap use their own removal mechanisms. Snap removal can remove app data. Other entries open the installed software center where available. [Linux details](docs/apps-unix-sources.md#linux) |
-| macOS | App bundles in system and user Applications folders | Eligible standalone bundles move to Trash. Grouped apps and recognized vendor uninstallers open in Finder for review. [macOS details](docs/apps-unix-sources.md#macos) |
+| Windows | Registered desktop apps, Steam uninstall registrations, and current-user Microsoft Store or MSIX apps | Windows Installer, supported registered uninstallers, Steam, or Windows’ current-user package-removal API performs the removal. Store removal can delete app-local data. Unsupported registrations stay unavailable. [Windows details](docs/apps-windows-sources.md) |
+| Linux | Flatpak apps, desktop Snaps, and package-owned desktop launchers | Flatpak preserves app data. Standard Snap removal can remove Snap data. Debian `dpkg`, RPM, or Pacman removes a launcher’s package after ownership and authorization checks. Unmapped or unsupported entries stay unavailable. [Linux details](docs/apps-unix-sources.md#linux) |
+| macOS | App bundles in system and user Applications folders | Run a verified signed vendor uninstaller, uninstall a matched Homebrew cask, or move an eligible standalone bundle to Trash. Homebrew uses regular uninstall without `--zap` and can remove cask-managed support components. Standalone Trash moves only the bundle. Apps without a verified route stay unavailable. [macOS details](docs/apps-unix-sources.md#macos) |
 
 ## Keyboard shortcuts
 
