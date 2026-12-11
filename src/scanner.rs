@@ -122,8 +122,8 @@ impl ScanTree {
 pub struct ScanOptions {
     /// Zero selects an automatic worker count capped at eight.
     pub threads: usize,
-    /// On Unix, keep discovery on the selected root's device. Other mounted
-    /// filesystems remain visible as mount points with no descendants.
+    /// Keep discovery on the selected Unix device. Linux also checks mount
+    /// identity, including bind mounts of files and directories on that device.
     pub stay_on_filesystem: bool,
 }
 

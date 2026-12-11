@@ -123,11 +123,16 @@ fn check_snap_change(
                 )))
             };
         }
-        return Err(nonempty(&change["message"]).unwrap_or("Snap could not report the change.").into());
+        return Err(nonempty(&change["message"])
+            .unwrap_or("Snap could not report the change.")
+            .into());
     }
-    if change["id"] != id || change["kind"] != "remove-snap"
+    if change["id"] != id
+        || change["kind"] != "remove-snap"
         || change["data"].get("snap-names").is_some_and(|names| {
-            !names.as_array().is_some_and(|names| names.len() == 1 && names[0] == package)
+            !names
+                .as_array()
+                .is_some_and(|names| names.len() == 1 && names[0] == package)
         })
     {
         return Err("Snap returned a different change than the requested removal.".into());
@@ -144,7 +149,9 @@ fn check_snap_change(
             }
         }
         (Some(true), Some(_)) => Ok(PendingStatus::Failed(
-            nonempty(&change["err"]).unwrap_or("Snap could not finish removal.").into(),
+            nonempty(&change["err"])
+                .unwrap_or("Snap could not finish removal.")
+                .into(),
         )),
         _ => Err("Snap returned an incomplete change status.".into()),
     }
@@ -467,14 +474,19 @@ fn uninstall_snap(app: &InstalledApp) -> Result<Outcome, String> {
     let end = Instant::now() + Duration::from_secs(180);
     while Instant::now() < end {
         match check_snap_change(package, change, |path| snap_request(path, false)) {
-            Ok(PendingStatus::Removed) => return Ok(Outcome::Removed(format!("Snap uninstalled {}.", app.name))),
+            Ok(PendingStatus::Removed) => {
+                return Ok(Outcome::Removed(format!("Snap uninstalled {}.", app.name)));
+            }
             Ok(PendingStatus::Failed(error)) => return Err(error),
             Ok(PendingStatus::Waiting) | Err(_) => {}
         }
         thread::sleep(Duration::from_secs(1));
     }
     Ok(Outcome::Launched {
-        message: format!("Snap is processing removal of {} (change {change}).", app.name),
+        message: format!(
+            "Snap is processing removal of {} (change {change}).",
+            app.name
+        ),
         operation: Some(change.into()),
     })
 }
@@ -724,10 +736,15 @@ mod tests {
         error["result"]["ready"] = json!(true);
         error["result"]["status"] = json!("Error");
         error["result"]["err"] = json!("snapshot failed");
-        assert!(matches!(check(&error, true), Ok(PendingStatus::Failed(message)) if message == "snapshot failed"));
+        assert!(
+            matches!(check(&error, true), Ok(PendingStatus::Failed(message)) if message == "snapshot failed")
+        );
         let expired = json!({"type":"error", "status-code":404});
         assert!(matches!(check(&expired, false), Ok(PendingStatus::Removed)));
-        assert!(matches!(check(&expired, true), Ok(PendingStatus::Failed(_))));
+        assert!(matches!(
+            check(&expired, true),
+            Ok(PendingStatus::Failed(_))
+        ));
         assert!(check_snap_change("photos", "53", |_| Err("socket closed".into())).is_err());
     }
 

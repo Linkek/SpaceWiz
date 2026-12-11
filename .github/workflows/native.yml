@@ -90,6 +90,9 @@ jobs:
           grep -Fx 'apparent_bytes=8' <<< "$result"
           grep -Fx 'errors=0' <<< "$result"
           "$scanner" --version
+          python_command=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python_command=python; fi
+          "$python_command" scripts/check-scanner.py "$scanner"
       - name: Generate third-party notices
         shell: bash
         run: |
@@ -180,6 +183,15 @@ jobs:
           plutil -lint package/SpaceWiz.app/Contents/Info.plist
           mkdir -p dist
           tar -czf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C package SpaceWiz.app spacewiz-scan LICENSE THIRD-PARTY-NOTICES.txt COPYRIGHT-library.html
+      - name: Smoke test packaged macOS desktop
+        if: runner.os == 'macOS'
+        run: |
+          fixture="$(mktemp -d)"
+          mkdir "$fixture/home" "$fixture/scan"
+          printf 'SpaceWiz' > "$fixture/scan/sample.txt"
+          tar -xzf "dist/spacewiz-${{ matrix.target }}.tar.gz" -C "$fixture"
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "spacewiz") | .version')"
+          swift scripts/smoke-macos-desktop.swift "$fixture" "$version"
       - name: Upload portable build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

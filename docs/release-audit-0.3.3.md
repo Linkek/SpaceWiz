@@ -22,6 +22,7 @@ These are synthetic release-profile measurements on one machine against the tagg
 | Same folder, time until entries are ready | 259 ms | 249 ms |
 | Filter 1 million matching entries, time on the UI thread | 158 ms | 0.46 ms |
 | Same filter, time until matches are ready | 158 ms | 191 ms |
+| Lay out the disk map for a million-entry folder | 21.4 ms | 0.045 ms |
 | Refresh 20,000 selected app rows, selection reconciliation | 950 ms | 17 ms |
 | Preview 50,000 fresh cache files, zero eligible | 17.1–19.7 s | 0.128–0.130 s |
 | Preview 10,000 old cache files, all eligible | 3.25 s | 2.20 s |
@@ -33,6 +34,7 @@ Both scanner versions returned the same file and byte counts with zero errors. T
 ## Verification
 
 - The Windows uninstall integration test registers a disposable desktop app and launches its real fixture executable. It checks quoted Unicode arguments, successful removal, cancellation, and refusal to start a changed registration. The test removes its own registry entries afterward.
+- A Windows scanner check uses a real loopback SMB share containing a disposable directory. A separate Linux scanner check compares the default scan with `--cross-filesystems` in a private mount namespace. The default counts one file and two skipped mounts. Crossing the mounts counts all three files.
 - A private Linux mount namespace tests both a directory bind mount and an individual file bind mount under a cache root. Only the ordinary eligible file enters the preview. Disposable package databases exercise native removal behavior without modifying installed applications on the test computer.
 - The site suite checks desktop and mobile layouts, keyboard and touch navigation, download destinations, accessibility, and operation with JavaScript disabled.
 - For native formatting, lint, test, build and packaging logs, see the [native build history](https://github.com/Linkek/SpaceWiz/actions/workflows/native.yml). To verify a download, compare its SHA-256 digest with the manifest on the [0.3.3 release](https://github.com/Linkek/SpaceWiz/releases/tag/v0.3.3).

@@ -21,8 +21,7 @@ const PACMAN: &str = "/usr/bin/pacman";
 const DPKG_DB: &str = "--admindir=/var/lib/dpkg";
 const DPKG_REFUSE: &str =
     "--refuse-depends,depends-version,remove-essential,remove-protected,hold,remove-reinstreq";
-const DPKG_TARGET_STATUS: &str =
-    r"${Package}:${Architecture}\t${Version}\t${Status}\n";
+const DPKG_TARGET_STATUS: &str = r"${Package}:${Architecture}\t${Version}\t${Status}\n";
 const DPKG_FORMAT: &str = r"${binary:Package}\t${Package}\t${Architecture}\t${Version}\t${Status}\t${Essential}\t${Protected}\t${Installed-Size}\n";
 const RPM_HEADER: &str =
     "%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{INSTALLTIME}\t%{SIZE}\\n";
@@ -48,7 +47,6 @@ impl Manager {
             .into_iter()
             .find(|manager| manager.source() == source)
     }
-
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -66,6 +64,7 @@ enum Protection {
     Allowed,
     Protected,
     Unknown,
+    UnsupportedFrontend,
 }
 
 impl Package {
@@ -90,6 +89,8 @@ impl Package {
             app.review = "This launcher does not safely identify an installed app package.".into();
         } else if self.protection == Protection::Unknown {
             app.review = "The system package protection rules could not be verified.".into();
+        } else if self.protection == Protection::UnsupportedFrontend {
+            app.review = "SpaceWiz cannot verify a single-package transaction through this system's configured RPM frontend.".into();
         } else if self.protection == Protection::Protected {
             app.review = format!("The system package manager protects {target} from removal.");
         } else if launcher_count != 1 {
@@ -338,12 +339,17 @@ fn rpm_owners(paths: &Candidates<'_>, owners: &mut Owners) {
     let route = rpm_transaction::route();
     let protected = rpm_policy::protected_packages();
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").ok();
-    let kernel_paths = release.as_deref().map(str::trim).filter(|s| package_version(s))
-        .map(|release| [
-            format!("/boot/vmlinuz-{release}"),
-            format!("/lib/modules/{release}"),
-            format!("/usr/lib/modules/{release}"),
-        ]);
+    let kernel_paths = release
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| package_version(s))
+        .map(|release| {
+            [
+                format!("/boot/vmlinuz-{release}"),
+                format!("/lib/modules/{release}"),
+                format!("/usr/lib/modules/{release}"),
+            ]
+        });
     let mut kernel_owners = HashSet::new();
     let format = format!("package\t{RPM_HEADER}[%{{FILENAMES}}\\n]");
     let success = read_lines(
@@ -353,7 +359,8 @@ fn rpm_owners(paths: &Candidates<'_>, owners: &mut Owners) {
                 package = rpm_package(fields).map(|mut package| {
                     let name = fields.split('\t').next().unwrap_or_default();
                     package.protection = match &protected {
-                        _ if route.is_none() || kernel_paths.is_none() => Protection::Unknown,
+                        _ if route.is_none() => Protection::UnsupportedFrontend,
+                        _ if kernel_paths.is_none() => Protection::Unknown,
                         Ok(protected) if protected.contains(name) => Protection::Protected,
                         Ok(_) => Protection::Allowed,
                         Err(()) => Protection::Unknown,
@@ -363,7 +370,10 @@ fn rpm_owners(paths: &Candidates<'_>, owners: &mut Owners) {
             } else {
                 let path = Path::new(line);
                 if let Some(pkg) = &package
-                    && kernel_paths.as_ref().is_some_and(|paths| paths.iter().any(|kernel| path.starts_with(kernel))) {
+                    && kernel_paths
+                        .as_ref()
+                        .is_some_and(|paths| paths.iter().any(|kernel| path.starts_with(kernel)))
+                {
                     kernel_owners.insert(pkg.target.clone());
                 }
                 if paths.contains(path) {
@@ -374,12 +384,16 @@ fn rpm_owners(paths: &Candidates<'_>, owners: &mut Owners) {
     );
     if success {
         for owner in matches.values_mut() {
-            owner.packages = owner.packages.drain().map(|mut package| {
-                if kernel_owners.contains(&package.target) {
-                    package.protection = Protection::Protected;
-                }
-                package
-            }).collect();
+            owner.packages = owner
+                .packages
+                .drain()
+                .map(|mut package| {
+                    if kernel_owners.contains(&package.target) {
+                        package.protection = Protection::Protected;
+                    }
+                    package
+                })
+                .collect();
         }
         merge_owners(owners, matches);
     }
@@ -506,8 +520,12 @@ pub(super) fn uninstall(
     };
     let (mut command, via_polkit) = removal_command(program)?;
     if manager == Manager::Debian {
-        command.arg(debian_removal_guard(package, launcher)?)
-            .args(["--root=/", DPKG_REFUSE, "--remove", "--"]);
+        command.arg(debian_removal_guard(package, launcher)?).args([
+            "--root=/",
+            DPKG_REFUSE,
+            "--remove",
+            "--",
+        ]);
     } else {
         command.args(["--root", "/", "--color", "never", "--remove", "--"]);
     }
@@ -651,7 +669,9 @@ fn run_pacman(
             // In particular, never accept the separate HoldPkg prompt.
             Some(false)
         } else {
-            output.contains(PACMAN_REMOVE_PROMPT).then(|| pacman_plan_matches(output, package))
+            output
+                .contains(PACMAN_REMOVE_PROMPT)
+                .then(|| pacman_plan_matches(output, package))
         }
     })
 }
