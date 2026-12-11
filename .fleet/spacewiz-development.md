@@ -33,3 +33,11 @@ Use Fleet to coordinate continuing work on SpaceWiz. Version 0.3.1 covers instal
 - [x] F17 Third-party notices. Two offline generations produced identical files for each of the four targets. The inventory includes Cargo package notices, bundled fonts, graphics bindings and Rust standard-library references. F06 checks the final packaged copies.
 - [x] F18 Network drive discovery. Windows resolves mapped letters and cached UNC names. Linux and macOS classify mounted network filesystems. Three Windows and seven Linux volume tests passed, including remote classification and excluding remote capacity queries. Native release CI exercises the macOS fixtures.
 - [x] F19 Network drive picker. Headless checks covered grouping at 790×540, the exact scan root, saved shortcuts, merging a mapped drive with a saved path, and forgetting the shortcut. A Windows scanner read one 8-byte file via a disposable loopback UNC share with zero errors.
+
+## Direct uninstall
+
+- [x] F20 Windows registration resolution and execution. The registered Steam route and Electron Builder fixture resolve directly. A disposable HKCU entry exercised real process launch, quoted Unicode arguments, confirmed removal, cancellation and rejection of a changed registration. The Windows suite passed all 99 tests. UAC eligibility was checked read-only on protected installed registrations.
+- [ ] F21 Linux package ownership and removal. Worker linux_remove, Sol high. Resolve desktop apps to exact packages and exercise the selected native removal route with fixtures.
+- [x] F22 macOS uninstall routing. Verified vendor helpers, uniquely owned single-app Homebrew casks and standalone Trash each have an explicit action. Updated the platform guide. Apple Silicon strict Clippy and Intel test compilation passed. The native run is part of F24.
+- [x] F23 Installed apps review and queue. Fifteen Windows UI tests passed with a mock backend, covering batch authorization, hidden workspace progress, Stop, cancellation and targeted confirmation. The queue checks pending external removals every three seconds, including while another SpaceWiz view is open.
+- [ ] F24 Review and deliver the integrated change. Worker ui, Sol, maintains the 0.3.2 product docs and version. The planner owns integration, native checks and the public release.

@@ -1,4 +1,4 @@
-//! Native inventory and user-initiated uninstall handoffs.
+//! Native inventory and user-initiated app removal.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -32,7 +32,6 @@ pub struct InstalledApp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
     Uninstall,
-    Manage,
     Unavailable,
 }
 
@@ -59,4 +58,9 @@ pub fn inventory() -> Result<Inventory, String> {
 
 pub fn uninstall(app: &InstalledApp) -> Result<Outcome, String> {
     backend::uninstall(app)
+}
+
+/// Check the specific installation after its external uninstaller has started.
+pub fn removal_confirmed(app: &InstalledApp) -> Result<bool, String> {
+    backend::removal_confirmed(app)
 }

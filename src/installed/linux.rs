@@ -7,11 +7,12 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
 mod icons;
+mod packages;
 pub(crate) use icons::{IconSource, load_icon};
 
 const FLATPAK: &str = "/usr/bin/flatpak";
@@ -60,7 +61,7 @@ pub(super) fn inventory() -> Result<Inventory, String> {
             Err(error) => list.warnings.push(error),
         }
     }
-    for (app, icon) in desktop_apps() {
+    for DesktopApp { row: app, icon, .. } in desktop_apps() {
         if let Some(icon) = icon.and_then(|value| icons.resolve(&value)) {
             list.icons.insert(app.id.clone(), icon);
         }
@@ -73,9 +74,27 @@ pub(super) fn uninstall(app: &InstalledApp) -> Result<Outcome, String> {
     match (app.source.as_str(), app.action) {
         (SOURCE_FLATPAK, ActionKind::Uninstall) => uninstall_flatpak(app),
         (SOURCE_SNAP, ActionKind::Uninstall) => uninstall_snap(app),
-        (SOURCE_DESKTOP, ActionKind::Manage) => manage_desktop(app),
+        (source, ActionKind::Uninstall) if packages::Manager::from_source(source).is_some() => {
+            let current = desktop_apps()
+                .into_iter()
+                .find(|current| current.row == *app)
+                .ok_or("The desktop app or its owning package changed. Refresh Apps and review it again.")?;
+            let package = current
+                .package
+                .ok_or("The desktop app has no supported package owner.")?;
+            packages::uninstall(app, &package, &current.path)
+        }
         _ => Err("This app has no supported removal action.".into()),
     }
+}
+
+pub(super) fn removal_confirmed(app: &InstalledApp) -> Result<bool, String> {
+    if app.source != SOURCE_SNAP || app.action != ActionKind::Uninstall {
+        return Err("This app has no pending Linux removal to check.".into());
+    }
+    let package = snap_package(app)?;
+    let response = snap_request(&format!("/v2/snaps/{package}"), false)?;
+    snap_removed(package, &response)
 }
 
 fn flatpak_apps() -> Result<Vec<InstalledApp>, String> {
@@ -378,10 +397,7 @@ fn uninstall_snap(app: &InstalledApp) -> Result<Outcome, String> {
     if !current.iter().any(|entry| entry.row.id == app.id) {
         return Err("The Snap installation changed. Refresh Apps and review it again.".into());
     }
-    let (package, _) = app.id.split_once(':').ok_or("Invalid Snap package.")?;
-    if !snap_name_is_valid(package) {
-        return Err("Invalid Snap package.".into());
-    }
+    let package = snap_package(app)?;
     let response = snap_request(&format!("/v2/snaps/{package}"), true)?;
     if response["type"].as_str() != Some("async") {
         let error =
@@ -420,6 +436,33 @@ fn uninstall_snap(app: &InstalledApp) -> Result<Outcome, String> {
     )))
 }
 
+fn snap_package(app: &InstalledApp) -> Result<&str, String> {
+    let (package, revision) = app.id.split_once(':').ok_or("Invalid Snap package.")?;
+    if snap_name_is_valid(package) && valid_ref_component(revision) {
+        Ok(package)
+    } else {
+        Err("Invalid Snap package.".into())
+    }
+}
+
+fn snap_removed(package: &str, response: &Value) -> Result<bool, String> {
+    let result = &response["result"];
+    match (response["type"].as_str(), response["status-code"].as_u64()) {
+        (Some("sync"), Some(200)) if result["name"].as_str() == Some(package) => Ok(false),
+        (Some("error"), Some(404))
+            if result["kind"].as_str() == Some("snap-not-found")
+                && result["value"]
+                    .as_str()
+                    .is_none_or(|value| value == package) =>
+        {
+            Ok(true)
+        }
+        _ => Err(nonempty(&result["message"])
+            .unwrap_or("Snap did not confirm the package's current status.")
+            .into()),
+    }
+}
+
 fn xdg_data_roots() -> (Option<PathBuf>, Vec<PathBuf>) {
     let home_data = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -434,11 +477,18 @@ fn xdg_data_roots() -> (Option<PathBuf>, Vec<PathBuf>) {
     (home_data, system_dirs)
 }
 
-fn desktop_apps() -> Vec<(InstalledApp, Option<String>)> {
+struct DesktopApp {
+    row: InstalledApp,
+    package: Option<packages::Package>,
+    icon: Option<String>,
+    path: PathBuf,
+}
+
+fn desktop_apps() -> Vec<DesktopApp> {
     let (home_data, system_dirs) = xdg_data_roots();
     let mut seen = HashSet::new();
-    let mut apps = Vec::new();
-    let store_available = software_center().is_some();
+    let mut entries = Vec::new();
+    let mut system_launchers = HashSet::new();
     for (root, user) in home_data
         .into_iter()
         .map(|path| (path, true))
@@ -449,39 +499,52 @@ fn desktop_apps() -> Vec<(InstalledApp, Option<String>)> {
         }
         let dir = root.join("applications");
         walk_desktop_entries(&dir, &dir, 0, &mut |id, path| {
+            let entry = desktop_entry(path);
+            if !user && entry.is_some() && packages::is_system_launcher(path) {
+                system_launchers.insert(path.to_path_buf());
+            }
             if !seen.insert(id.clone()) {
                 return;
             }
-            let Some(entry) = desktop_entry(path) else {
-                return;
-            };
-            let action = if !user && store_available {
-                ActionKind::Manage
-            } else {
-                ActionKind::Unavailable
-            };
-            apps.push((
-                InstalledApp {
-                    id,
-                    name: entry.name,
-                    version: String::new(),
-                    publisher: String::new(),
-                    source: SOURCE_DESKTOP.into(),
-                    scope: if user { "Current user" } else { "System" }.into(),
-                    size_bytes: None,
-                    action,
-                    review: match action {
-                        ActionKind::Manage => {
-                            "Open the system software center to check its removal options.".into()
-                        }
-                        _ => "Use the original installation method to manage this app.".into(),
-                    },
-                },
-                entry.icon,
-            ));
+            if let Some(entry) = entry {
+                entries.push((id, path.to_path_buf(), entry, user));
+            }
         });
     }
-    apps
+    let (mut owners, launcher_counts) =
+        packages::owners(system_launchers.iter().map(PathBuf::as_path));
+    let authorization_available = packages::authorization_available();
+    entries
+        .into_iter()
+        .map(|(id, path, entry, user)| {
+            let package = (!user).then(|| owners.remove(&path)).flatten();
+            let mut app = InstalledApp {
+                id: format!("desktop:{id}"),
+                name: entry.name,
+                version: String::new(),
+                publisher: String::new(),
+                source: SOURCE_DESKTOP.into(),
+                scope: if user { "Current user" } else { "System" }.into(),
+                size_bytes: None,
+                action: ActionKind::Unavailable,
+                review: "No supported uninstaller was found for this desktop entry.".into(),
+            };
+            if let Some(package) = &package {
+                package.describe(
+                    &mut app,
+                    launcher_counts[package],
+                    authorization_available,
+                    packages::is_safe_launcher(&path),
+                );
+            }
+            DesktopApp {
+                row: app,
+                package,
+                icon: entry.icon,
+                path,
+            }
+        })
+        .collect()
 }
 
 fn walk_desktop_entries(
@@ -574,41 +637,6 @@ fn parse_desktop_entry(data: &str, managed: bool) -> Option<DesktopEntry> {
     }
 }
 
-fn software_center() -> Option<(&'static str, &'static str)> {
-    [
-        ("/usr/bin/gnome-software", "--details"),
-        ("/usr/bin/plasma-discover", ""),
-        ("/usr/bin/snap-store", ""),
-    ]
-    .into_iter()
-    .find(|(path, _)| Path::new(path).is_file())
-}
-
-fn manage_desktop(app: &InstalledApp) -> Result<Outcome, String> {
-    let current = desktop_apps()
-        .into_iter()
-        .map(|(entry, _)| entry)
-        .find(|entry| {
-            entry.id == app.id && entry.name == app.name && entry.action == ActionKind::Manage
-        })
-        .ok_or("The desktop app changed. Refresh Apps and review it again.")?;
-    let (program, details) =
-        software_center().ok_or("The system software center is unavailable.")?;
-    let mut command = Command::new(program);
-    if !details.is_empty() && valid_ref_component(&current.id) {
-        command.arg(format!("{details}={}", current.id));
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("Could not open the system software center: {error}"))?;
-    Ok(Outcome::Launched(
-        "Opened the system software center.".into(),
-    ))
-}
-
 fn command_error(context: &str, output: &Output) -> String {
     let error = String::from_utf8_lossy(&output.stderr);
     if error.trim().is_empty() {
@@ -622,6 +650,39 @@ fn command_error(context: &str, output: &Output) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn snap_removal_requires_an_exact_not_found_response() {
+        let package = "photos";
+        assert_eq!(
+            snap_removed(
+                package,
+                &json!({
+                    "type": "error", "status-code": 404,
+                    "result": {"kind": "snap-not-found", "value": "photos"},
+                })
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            snap_removed(
+                package,
+                &json!({
+                    "type": "sync", "status-code": 200,
+                    "result": {"name": "photos", "revision": "421"},
+                })
+            ),
+            Ok(false)
+        );
+        for result in [
+            json!({"kind": "snap-not-found", "value": "other"}),
+            json!({"kind": "server-error"}),
+            json!({}),
+        ] {
+            let reply = json!({"type": "error", "status-code": 404, "result": result});
+            assert!(snap_removed(package, &reply).is_err());
+        }
+    }
 
     #[test]
     fn flatpak_rows_keep_exact_scope_ref_and_revision() {

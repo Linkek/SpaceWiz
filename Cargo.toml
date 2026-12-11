@@ -1,6 +1,6 @@
 [package]
 name = "spacewiz"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 default-run = "spacewiz"
 description = "A native disk-space explorer with a live interactive treemap"
@@ -27,9 +27,9 @@ rfd = { version = "0.17.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
+serde_json = { version = "1", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-serde_json = { version = "1", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 resvg = { version = "0.47", default-features = false, optional = true }
 

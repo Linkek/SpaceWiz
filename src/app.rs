@@ -1796,6 +1796,9 @@ impl eframe::App for SpaceWizApp {
         self.status_bar(root_ui);
         let previous_workspace = self.workspace;
         self.command_bar(root_ui, ctx);
+        if self.workspace != Workspace::Apps {
+            self.apps.update_hidden(ctx);
+        }
         self.update_scan_view(ctx, previous_workspace != self.workspace);
         self.inspector(root_ui, ctx);
         egui::CentralPanel::default()

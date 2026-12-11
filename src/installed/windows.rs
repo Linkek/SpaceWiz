@@ -1,10 +1,8 @@
 use super::{ActionKind, InstalledApp, Inventory, Outcome};
-use crate::file_manager::show_settings;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Command;
 use std::ptr::{null, null_mut};
@@ -24,19 +22,19 @@ use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
-    RRF_NOEXPAND, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey,
-    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+    REG_EXPAND_SZ, RRF_NOEXPAND, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
-use windows_sys::Win32::System::SystemInformation::{
-    GetSystemDirectoryW, GetSystemWindowsDirectoryW,
-};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
+mod commands;
+mod elevation;
 mod icons;
+use commands::{NativeCommand, RegisteredCommand};
 pub(crate) use icons::{IconSource, load_icon};
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
-const SETTINGS_URI: &str = "ms-settings:appsfeatures";
 const STALE: &str =
     "This application registration changed or disappeared. Refresh the list and review it again.";
 
@@ -66,6 +64,12 @@ impl RegistryKey {
     }
 
     fn string(&self, name: &str) -> String {
+        self.string_value(name)
+            .map(|(value, _)| value)
+            .unwrap_or_default()
+    }
+
+    fn string_value(&self, name: &str) -> Option<(String, bool)> {
         let name = wide(name);
         let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
         let mut size = 0;
@@ -82,9 +86,10 @@ impl RegistryKey {
             )
         };
         if status != ERROR_SUCCESS || size > 65_536 {
-            return String::new();
+            return None;
         }
         let mut buffer = vec![0u16; size.div_ceil(2) as usize];
+        let mut kind = 0;
         // SAFETY: the UTF-16 buffer has at least size bytes of writable capacity.
         let status = unsafe {
             RegGetValueW(
@@ -92,16 +97,18 @@ impl RegistryKey {
                 null(),
                 name.as_ptr(),
                 flags,
-                null_mut(),
+                &mut kind,
                 buffer.as_mut_ptr().cast(),
                 &mut size,
             )
         };
         if status != ERROR_SUCCESS || size % 2 != 0 {
-            return String::new();
+            return None;
         }
         let value = &buffer[..(size / 2) as usize];
-        String::from_utf16(value.strip_suffix(&[0]).unwrap_or(value)).unwrap_or_default()
+        String::from_utf16(value.strip_suffix(&[0]).unwrap_or(value))
+            .ok()
+            .map(|value| (value, kind == REG_EXPAND_SZ))
     }
 
     fn dword(&self, name: &str) -> Option<u32> {
@@ -189,7 +196,10 @@ struct Registration {
     version: String,
     publisher: String,
     command: String,
+    expand_command: bool,
     install_location: String,
+    bundle_cache_path: String,
+    bundle_provider: String,
     size_kib: Option<u32>,
     msi: bool,
     no_remove: bool,
@@ -209,12 +219,16 @@ impl Registration {
         {
             return None;
         }
+        let (command, expand_command) = key.string_value("UninstallString").unwrap_or_default();
         Some(Self {
             name,
             version: key.string("DisplayVersion").trim().to_owned(),
             publisher,
-            command: key.string("UninstallString"),
+            command,
+            expand_command,
             install_location: key.string("InstallLocation"),
+            bundle_cache_path: key.string("BundleCachePath"),
+            bundle_provider: key.string("BundleProviderKey"),
             size_kib: key.dword("EstimatedSize").filter(|size| *size > 0),
             msi: key.dword("WindowsInstaller") == Some(1),
             no_remove: key.dword("NoRemove").is_some_and(|value| value != 0),
@@ -231,21 +245,33 @@ impl Registration {
         if self.no_remove {
             return Plan::Unavailable;
         }
-        if self.msi {
+        let command = if self.expand_command {
+            commands::expand(&self.command).unwrap_or_default()
+        } else {
+            self.command.as_str().into()
+        };
+        if self.msi || commands::registered_msi(&command, subkey) {
             return if valid_product_code(subkey)
                 && msi_matches_registration(subkey, scope, &self.name)
             {
                 Plan::Msi(subkey.to_owned())
             } else {
-                Plan::Settings
+                Plan::Unavailable
             };
         }
-        if let Some((path, args)) = vendor_command(&self.command)
-            && let Some(file) = validated_vendor_file(&path, &self.install_location)
-        {
-            return Plan::Vendor(file, args);
-        }
-        Plan::Settings
+        RegisteredCommand::parse(&command).map_or(Plan::Unavailable, |command| {
+            if commands::is_steam_key(subkey) {
+                command.steam(subkey).map_or(Plan::Unavailable, Plan::Steam)
+            } else if !self.bundle_provider.is_empty() && !self.bundle_cache_path.is_empty() {
+                command
+                    .bundle(subkey, &self.bundle_cache_path)
+                    .map_or(Plan::Unavailable, Plan::Bundle)
+            } else {
+                command
+                    .vendor(&self.name, &self.install_location, scope)
+                    .map_or(Plan::Unavailable, Plan::Vendor)
+            }
+        })
     }
 
     fn app(&self, subkey: &str, scope: Scope, view: &str, plan: &Plan) -> InstalledApp {
@@ -254,17 +280,21 @@ impl Registration {
                 ActionKind::Uninstall,
                 "Windows Installer will open for this app. Follow its prompts to uninstall.",
             ),
-            Plan::Vendor(_, _) => (
+            Plan::Vendor(_) | Plan::Bundle(_) => (
                 ActionKind::Uninstall,
-                "The app's registered uninstaller will open. Follow its prompts to uninstall.",
+                "Run the app's registered uninstaller. Follow any prompts it displays.",
             ),
-            Plan::Settings => (
-                ActionKind::Manage,
-                "Find this app in Windows Settings and use its Uninstall option when available.",
+            Plan::Steam(_) => (
+                ActionKind::Uninstall,
+                "Steam will handle removal of this game. Follow any prompts in Steam.",
+            ),
+            Plan::Unavailable if self.no_remove => (
+                ActionKind::Unavailable,
+                "This app is registered without a Remove option.",
             ),
             Plan::Unavailable => (
                 ActionKind::Unavailable,
-                "This app is registered without a Remove option.",
+                "No supported direct uninstaller is available for this registration.",
             ),
         };
         let mut state = DefaultHasher::new();
@@ -281,7 +311,11 @@ impl Registration {
             name: self.name.clone(),
             version: self.version.clone(),
             publisher: self.publisher.clone(),
-            source: if self.msi {
+            source: if matches!(plan, Plan::Steam(_)) {
+                "Steam"
+            } else if matches!(plan, Plan::Bundle(_)) {
+                "WiX Burn"
+            } else if self.msi || matches!(plan, Plan::Msi(_)) {
                 "Windows Installer"
             } else {
                 "Windows desktop"
@@ -329,19 +363,12 @@ fn is_runtime(name: &str, publisher: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-#[derive(Hash, Clone)]
-struct VendorFile {
-    path: PathBuf,
-    size: u64,
-    creation_time: u64,
-    last_write_time: u64,
-}
-
 #[derive(Hash)]
 enum Plan {
     Msi(String),
-    Vendor(VendorFile, Vec<String>),
-    Settings,
+    Vendor(NativeCommand),
+    Bundle(NativeCommand),
+    Steam(NativeCommand),
     Unavailable,
 }
 
@@ -385,8 +412,7 @@ fn msi_matches_registration(product: &str, scope: Scope, name: &str) -> bool {
             _ => None,
         }
     };
-    // msiexec /x selects a product code. If the code exists in multiple
-    // installation contexts, leave the context selection to Windows Settings.
+    // msiexec /x selects a product code, so refuse codes that identify multiple contexts.
     let context = match (
         scope,
         installed(MSIINSTALLCONTEXT_MACHINE),
@@ -416,48 +442,13 @@ fn msi_matches_registration(product: &str, scope: Scope, name: &str) -> bool {
             .is_ok_and(|registered| registered.trim().eq_ignore_ascii_case(name))
 }
 
-fn vendor_command(command: &str) -> Option<(PathBuf, Vec<String>)> {
-    let command = command.trim();
-    if command.contains(['\0', '\n', '\r']) {
-        return None;
-    }
-    let (executable, arguments) = if let Some(rest) = command.strip_prefix('"') {
-        let (path, args) = rest.split_once('"')?;
-        if !args.is_empty() && !args.starts_with([' ', '\t']) {
-            return None;
-        }
-        (path, args)
-    } else {
-        command.split_at(command.find([' ', '\t']).unwrap_or(command.len()))
-    };
-    let path = PathBuf::from(executable);
-    if !absolute_drive_path(&path) || !uninstaller_filename(&path) {
-        return None;
-    }
-    let arguments: Vec<_> = arguments
-        .split_ascii_whitespace()
-        .map(str::to_owned)
-        .collect();
-    if arguments.len() > 1
-        || !arguments.iter().all(|arg| {
-            matches!(
-                arg.to_ascii_lowercase().as_str(),
-                "/uninstall" | "--uninstall" | "/remove" | "--remove"
-            )
-        })
-    {
-        return None;
-    }
-    Some((path, arguments))
-}
-
 fn absolute_drive_path(path: &Path) -> bool {
     path.is_absolute()
         && matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
         && path
             .as_os_str()
             .to_str()
-            .is_some_and(|s| !s[2..].contains([':', '%', '"', '\0']))
+            .is_some_and(|s| !s[2..].contains([':', '"', '\0']))
         && !path
             .components()
             .any(|component| component == Component::ParentDir)
@@ -471,7 +462,10 @@ fn uninstaller_filename(path: &Path) -> bool {
     if matches!(
         name.as_str(),
         "uninstall.exe" | "uninstaller.exe" | "uninst.exe"
-    ) {
+    ) || (name.starts_with("uninstall ") && name.ends_with(".exe"))
+        || name.ends_with("-uninstall.exe")
+        || name.ends_with("_uninstall.exe")
+    {
         return true;
     }
     if name == "helper.exe" {
@@ -530,31 +524,6 @@ fn path_under(path: &Path, directory: &Path) -> bool {
                 .as_os_str()
                 .eq_ignore_ascii_case(component.as_os_str())
         })
-    })
-}
-
-fn validated_vendor_file(path: &Path, install_location: &str) -> Option<VendorFile> {
-    let path = normalized_local(path)?;
-    let windows_directory = normalized_local(&windows_directory(GetSystemWindowsDirectoryW)?)?;
-    let metadata = path.metadata().ok()?;
-    if !metadata.is_file() || !uninstaller_filename(&path) || path_under(&path, &windows_directory)
-    {
-        return None;
-    }
-    // A drive root cannot identify an application's installation directory.
-    path.parent()?.parent()?;
-    // When the installer recorded an install folder, require the uninstaller to belong to it.
-    let location = Path::new(install_location.trim().trim_matches('"'));
-    if !install_location.trim().is_empty()
-        && (!absolute_drive_path(location) || !path_under(&path, &normalized_local(location)?))
-    {
-        return None;
-    }
-    Some(VendorFile {
-        path,
-        size: metadata.file_size(),
-        creation_time: metadata.creation_time(),
-        last_write_time: metadata.last_write_time(),
     })
 }
 
@@ -652,8 +621,8 @@ fn package_action(healthy: bool) -> (ActionKind, &'static str) {
         )
     } else {
         (
-            ActionKind::Manage,
-            "Open this app in Windows Settings to review its available options.",
+            ActionKind::Unavailable,
+            "Windows did not report this app as healthy enough for direct removal.",
         )
     }
 }
@@ -758,29 +727,6 @@ pub(super) fn inventory() -> Result<Inventory, String> {
     Ok(list)
 }
 
-fn open_settings(app: &InstalledApp) -> Result<Outcome, String> {
-    show_settings(SETTINGS_URI)?;
-    Ok(Outcome::Launched(format!(
-        "Opened Installed apps in Windows Settings. Find {} to continue.",
-        app.name
-    )))
-}
-
-fn package_settings_uri(family: &HSTRING) -> Option<String> {
-    let family = family.to_string_lossy();
-    let (name, publisher) = family.split_once('_')?;
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-        || publisher.len() != 13
-        || !publisher.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    Some(format!("ms-settings:appsfeatures-app?{family}"))
-}
-
 fn package_removal(manager: &PackageManager, full_name: &HSTRING) -> windows::core::Result<()> {
     let result = manager.RemovePackageAsync(full_name)?.join()?;
     let extended = result.ExtendedErrorCode()?;
@@ -795,7 +741,7 @@ fn package_removal(manager: &PackageManager, full_name: &HSTRING) -> windows::co
 }
 
 fn uninstall_package(app: &InstalledApp, full_name: &str) -> Result<Outcome, String> {
-    let apartment = RuntimeApartment::initialize().map_err(|error| error.to_string())?;
+    let _apartment = RuntimeApartment::initialize().map_err(|error| error.to_string())?;
     let manager = PackageManager::new().map_err(|error| error.to_string())?;
     let user = HSTRING::new();
     let full_name = HSTRING::from(full_name);
@@ -815,70 +761,45 @@ fn uninstall_package(app: &InstalledApp, full_name: &str) -> Result<Outcome, Str
         .Id()
         .and_then(|id| id.FamilyName())
         .map_err(|error| error.to_string())?;
-    let reason = match app.action {
-        ActionKind::Uninstall => match package_removal(&manager, &full_name) {
-            Ok(()) => {
-                let still_installed = manager
-                    .FindPackagesByUserSecurityIdPackageFamilyNameWithPackageTypes(
-                        &user, &family, PackageTypes::Main,
-                    )
-                    .and_then(|packages| packages.First()?.HasCurrent())
-                    .map_err(|error| format!("Windows reported removing {}. Could not verify its current installation state — {error}", app.name))?;
-                if still_installed {
-                    return Err(format!(
-                        "Windows still lists {} for your account. Refresh the list to check its current version.",
-                        app.name
-                    ));
-                }
-                return Ok(Outcome::Removed(format!(
-                    "Windows removed {} for your account.",
+    if app.action != ActionKind::Uninstall {
+        return Err(STALE.to_owned());
+    }
+    match package_removal(&manager, &full_name) {
+        Ok(()) => {
+            let still_installed = manager
+                .FindPackagesByUserSecurityIdPackageFamilyNameWithPackageTypes(
+                    &user, &family, PackageTypes::Main,
+                )
+                .and_then(|packages| packages.First()?.HasCurrent())
+                .map_err(|error| format!("Windows reported removing {}. Could not verify its current installation state — {error}", app.name))?;
+            if still_installed {
+                return Err(format!(
+                    "Windows still lists {} for your account. Refresh the list to check its current version.",
                     app.name
-                )));
+                ));
             }
-            Err(error) if matches!(error.code().0 as u32, 0x80004004 | 0x800704C7) => {
-                return Ok(Outcome::Cancelled(format!(
-                    "Uninstall of {} was cancelled.",
-                    app.name
-                )));
-            }
-            Err(error) => Some(format!(
-                "Windows could not uninstall {} — {error}.",
+            Ok(Outcome::Removed(format!(
+                "Windows removed {} for your account.",
                 app.name
-            )),
-        },
-        ActionKind::Manage => None,
-        ActionKind::Unavailable => return Err(STALE.to_owned()),
-    };
-    // Release WinRT before opening Settings on an STA.
-    drop(package);
-    drop(manager);
-    drop(apartment);
-    let uri = package_settings_uri(&family);
-    let settings = if let Some(uri) = uri
-        && show_settings(&uri).is_ok()
-    {
-        Ok(Outcome::Launched(format!(
-            "Opened Windows Settings for {}.",
-            app.name
-        )))
-    } else {
-        open_settings(app)
-    };
-    match (reason, settings) {
-        (Some(reason), Ok(Outcome::Launched(message))) => {
-            Ok(Outcome::Launched(format!("{reason} {message}")))
+            )))
         }
-        (Some(reason), Err(error)) => Err(format!("{reason} {error}")),
-        (_, settings) => settings,
+        Err(error) if matches!(error.code().0 as u32, 0x80004004 | 0x800704C7) => Ok(
+            Outcome::Cancelled(format!("Uninstall of {} was cancelled.", app.name)),
+        ),
+        Err(error) => Err(format!(
+            "Windows could not uninstall {} — {error}",
+            app.name
+        )),
     }
 }
 
-fn run_plan(plan: Plan, app: &InstalledApp) -> Result<Outcome, String> {
+fn run_plan(
+    plan: Plan,
+    app: &InstalledApp,
+    machine_key: Option<&RegistryKey>,
+) -> Result<Outcome, String> {
     match plan {
-        Plan::Unavailable => {
-            Err("Windows did not register a Remove option for this app.".to_owned())
-        }
-        Plan::Settings => open_settings(app),
+        Plan::Unavailable => Err(app.review.clone()),
         Plan::Msi(product) => {
             let system = windows_directory(GetSystemDirectoryW)
                 .ok_or_else(|| "Could not locate Windows Installer.".to_owned())?;
@@ -887,45 +808,90 @@ fn run_plan(plan: Plan, app: &InstalledApp) -> Result<Outcome, String> {
                 .args(msi_arguments(&product))
                 .status();
             match status.map(|value| value.code().map(|code| code as u32)) {
-                Ok(Some(ERROR_SUCCESS)) => Ok(Outcome::Removed(format!(
-                    "Windows Installer removed {}.",
-                    app.name
-                ))),
-                Ok(Some(ERROR_SUCCESS_REBOOT_REQUIRED)) => Ok(Outcome::Removed(format!(
-                    "Windows Installer removed {}. A restart is required to finish.",
-                    app.name
-                ))),
-                Ok(Some(ERROR_INSTALL_USEREXIT | ERROR_CANCELLED)) => Ok(Outcome::Cancelled(
-                    format!("Uninstall of {} was cancelled.", app.name),
-                )),
-                Ok(code) => Err(format!(
-                    "Windows Installer did not remove {} (exit {}).",
-                    app.name,
-                    code.map_or_else(|| "unknown".to_owned(), |value| value.to_string())
-                )),
+                Ok(code) => executable_finished(app, "Windows Installer", code),
                 Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED as i32) => Ok(
                     Outcome::Cancelled(format!("Uninstall of {} was cancelled.", app.name)),
                 ),
-                Err(_) => open_settings(app),
-            }
-        }
-        Plan::Vendor(file, arguments) => {
-            let parent = file.path.parent().ok_or_else(|| STALE.to_owned())?;
-            match Command::new(&file.path)
-                .current_dir(parent)
-                .args(arguments)
-                .spawn()
-            {
-                Ok(_) => Ok(Outcome::Launched(format!(
-                    "Opened the uninstaller for {}. Refresh the list when it finishes.",
+                Err(error) => Err(format!(
+                    "Could not open Windows Installer for {} — {error}",
                     app.name
-                ))),
-                Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED as i32) => Ok(
-                    Outcome::Cancelled(format!("Uninstall of {} was cancelled.", app.name)),
-                ),
-                Err(_) => open_settings(app),
+                )),
             }
         }
+        Plan::Vendor(command) | Plan::Bundle(command) => {
+            let provider = "The registered uninstaller";
+            match command.spawn(machine_key) {
+                Ok(process) => match process.wait() {
+                    Ok(code) => executable_finished(app, provider, code),
+                    Err(error) => Err(format!(
+                        "{provider} started for {}. Could not read its result — {error}",
+                        app.name
+                    )),
+                },
+                Err(error) => start_error(app, provider, error),
+            }
+        }
+        Plan::Steam(command) => match command.spawn(None) {
+            Ok(_) => Ok(Outcome::Launched(format!(
+                "Sent the uninstall request for {} to Steam. Follow any prompts in Steam. SpaceWiz will check the registration.",
+                app.name
+            ))),
+            Err(error) => start_error(app, "Steam", error),
+        },
+    }
+}
+
+fn start_error(app: &InstalledApp, provider: &str, error: io::Error) -> Result<Outcome, String> {
+    if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+        return Ok(Outcome::Cancelled(format!(
+            "Uninstall of {} was cancelled.",
+            app.name
+        )));
+    }
+    Err(format!(
+        "Could not start {} for {} — {error}",
+        provider.trim_start_matches("The "),
+        app.name
+    ))
+}
+
+fn executable_finished(
+    app: &InstalledApp,
+    provider: &str,
+    code: Option<u32>,
+) -> Result<Outcome, String> {
+    let reboot = if code == Some(ERROR_SUCCESS_REBOOT_REQUIRED) {
+        " A restart is required to finish."
+    } else {
+        ""
+    };
+    match code {
+        Some(ERROR_SUCCESS | ERROR_SUCCESS_REBOOT_REQUIRED) => match removal_confirmed(app) {
+            Ok(true) => Ok(Outcome::Removed(format!(
+                "Windows no longer lists {} as installed.{reboot}",
+                app.name
+            ))),
+            Ok(false) => Ok(Outcome::Launched(format!(
+                "{provider} finished, and Windows still lists {}. SpaceWiz will check the registration again.{reboot}",
+                app.name
+            ))),
+            Err(error) => Ok(Outcome::Launched(format!(
+                "{provider} finished for {}.{reboot} {error}",
+                app.name
+            ))),
+        },
+        Some(ERROR_INSTALL_USEREXIT | ERROR_CANCELLED) => Ok(Outcome::Cancelled(format!(
+            "Uninstall of {} was cancelled.",
+            app.name
+        ))),
+        Some(code) => Err(format!(
+            "{provider} reported exit code {code} while removing {}.",
+            app.name
+        )),
+        None => Ok(Outcome::Launched(format!(
+            "{provider} started for {}. Follow its prompts. SpaceWiz will check the registration.",
+            app.name
+        ))),
     }
 }
 
@@ -934,7 +900,22 @@ pub(super) fn uninstall(app: &InstalledApp) -> Result<Outcome, String> {
         return uninstall_package(app, full_name);
     }
 
-    let mut parts = app.id.splitn(5, ':');
+    let (scope, view, view_id, subkey) = desktop_identity(&app.id)?;
+    let key = open_registration(scope, view, subkey).map_err(|_| STALE.to_owned())?;
+    let registration = Registration::read(&key, subkey).ok_or_else(|| STALE.to_owned())?;
+    let plan = registration.plan(subkey, scope);
+    if &registration.app(subkey, scope, view_id, &plan) != app {
+        return Err(STALE.to_owned());
+    }
+    let machine_key = (scope == Scope::Machine
+        && !registration.expand_command
+        && !registration.command.contains('%'))
+    .then_some(&key);
+    run_plan(plan, app, machine_key)
+}
+
+fn desktop_identity(id: &str) -> Result<(Scope, u32, &str, &str), String> {
+    let mut parts = id.splitn(5, ':');
     let (Some("arp"), Some(scope), Some(view), Some(_), Some(subkey)) = (
         parts.next(),
         parts.next(),
@@ -956,56 +937,39 @@ pub(super) fn uninstall(app: &InstalledApp) -> Result<Outcome, String> {
     if subkey.is_empty() || subkey.contains(['\\', '\0']) {
         return Err(STALE.to_owned());
     }
-    let root = RegistryKey::open(scope.key(), UNINSTALL_KEY, view).map_err(|_| STALE.to_owned())?;
-    let key = RegistryKey::open(root.0, subkey, view).map_err(|_| STALE.to_owned())?;
-    let registration = Registration::read(&key, subkey).ok_or_else(|| STALE.to_owned())?;
-    let plan = registration.plan(subkey, scope);
-    if &registration.app(subkey, scope, view_id, &plan) != app {
-        return Err(STALE.to_owned());
+    Ok((scope, view, view_id, subkey))
+}
+
+fn open_registration(scope: Scope, view: u32, subkey: &str) -> io::Result<RegistryKey> {
+    RegistryKey::open(scope.key(), &format!(r"{UNINSTALL_KEY}\{subkey}"), view)
+}
+
+pub(super) fn removal_confirmed(app: &InstalledApp) -> Result<bool, String> {
+    if app.id.starts_with("msix:") {
+        // MSIX waits for deployment and verifies the entire family before reporting removal.
+        return Ok(false);
     }
-    run_plan(plan, app)
+    let (scope, view, _, subkey) = desktop_identity(&app.id)?;
+    match open_registration(scope, view, subkey) {
+        Ok(_) => Ok(false),
+        Err(error)
+            if matches!(
+                error.raw_os_error().map(|value| value as u32),
+                Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+            ) =>
+        {
+            Ok(true)
+        }
+        Err(error) => Err(format!(
+            "Could not recheck the registration for {} — {error}",
+            app.name
+        )),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn native_vendor_plan_preserves_spaces_and_has_only_the_removal_argument() {
-        let (path, args) =
-            vendor_command(r#""C:\Program Files\Example App\unins000.exe" /uninstall"#).unwrap();
-        assert_eq!(
-            path,
-            Path::new(r"C:\Program Files\Example App\unins000.exe")
-        );
-        assert_eq!(args, ["/uninstall"]);
-        assert!(vendor_command(r"C:\Example\uninstall.exe").is_some());
-        assert!(vendor_command(r#""C:\Program Files\Example\uninstall\helper.exe""#).is_some());
-    }
-
-    #[test]
-    fn unknown_or_noninteractive_commands_go_to_settings() {
-        for command in [
-            r"C:\Program Files\Example\uninst.exe",
-            r"uninstall.exe",
-            r"C:uninstall.exe",
-            r"\\server\share\uninstall.exe",
-            r"C:\apps\..\uninstall.exe",
-            r"C:\apps\uninstall.exe:other",
-            r"%LOCALAPPDATA%\apps\uninstall.exe",
-            r"C:\apps\uninst.cmd",
-            r"C:\Windows\System32\cmd.exe /c C:\apps\uninst.exe",
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -File C:\apps\remove.ps1",
-            r"C:\Windows\System32\rundll32.exe setupapi.dll,InstallHinfSection",
-            r#"C:\apps\uninst.exe /uninstall & "C:\another.exe""#,
-            r"C:\apps\uninst.exe /S",
-            r"C:\apps\uninst.exe /quiet",
-            r#"C:\apps\uninst.exe --target "C:\other app""#,
-            r#""C:\apps\uninst.exe"/uninstall"#,
-        ] {
-            assert!(vendor_command(command).is_none(), "{command}");
-        }
-    }
 
     #[test]
     fn msi_dry_run_uses_only_validated_product_identity_and_interactive_flags() {
@@ -1019,32 +983,23 @@ mod tests {
     }
 
     #[test]
-    fn app_identity_tracks_the_registration_and_resolved_vendor_file() {
+    fn app_identity_tracks_the_registration_and_resolved_plan() {
         let subkey = "Example:User";
         let mut registration = Registration {
             name: "Example".to_owned(),
             version: "1.0".to_owned(),
             publisher: "Example Publisher".to_owned(),
             command: r"C:\Example\uninstall.exe".to_owned(),
+            expand_command: false,
             install_location: r"C:\Example".to_owned(),
+            bundle_cache_path: String::new(),
+            bundle_provider: String::new(),
             size_kib: Some(12),
             msi: false,
             no_remove: false,
         };
-        let mut file = VendorFile {
-            path: PathBuf::from(r"C:\Example\uninstall.exe"),
-            size: 10,
-            creation_time: 11,
-            last_write_time: 12,
-        };
-        let reviewed = registration.app(
-            subkey,
-            Scope::User,
-            "64",
-            &Plan::Vendor(file.clone(), Vec::new()),
-        );
-        file.last_write_time += 1;
-        let updated_plan = Plan::Vendor(file, Vec::new());
+        let reviewed = registration.app(subkey, Scope::User, "64", &Plan::Unavailable);
+        let updated_plan = Plan::Msi("{000C1109-0000-0000-C000-000000000046}".to_owned());
         let replaced = registration.app(subkey, Scope::User, "64", &updated_plan);
         assert_ne!(reviewed.id, replaced.id);
         registration.command.push_str(" /uninstall");
@@ -1053,18 +1008,10 @@ mod tests {
     }
 
     #[test]
-    fn packaged_apps_use_current_user_uninstall_or_the_official_settings_page() {
+    fn packaged_apps_use_current_user_uninstall_or_are_unavailable() {
         assert_eq!(package_action(true).0, ActionKind::Uninstall);
         assert!(package_action(true).1.contains("local data"));
-        assert_eq!(package_action(false).0, ActionKind::Manage);
-        assert_eq!(
-            package_settings_uri(&HSTRING::from("Example.App_8wekyb3d8bbwe")).as_deref(),
-            Some("ms-settings:appsfeatures-app?Example.App_8wekyb3d8bbwe")
-        );
-        assert!(
-            package_settings_uri(&HSTRING::from("other?Target=Example.App_8wekyb3d8bbwe"))
-                .is_none()
-        );
+        assert_eq!(package_action(false).0, ActionKind::Unavailable);
     }
 
     #[test]
