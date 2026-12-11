@@ -1,8 +1,8 @@
 # SpaceWiz ✨
 
-**Find the folders that ate your free space.** SpaceWiz is a native Rust disk explorer for Windows, Linux, and macOS. Scan a drive, follow the biggest block into its folder, and jump straight to the file in your desktop file manager. The Cleaner tab lets you review old temporary files for removal.
+**Find the folders that ate your free space.** SpaceWiz is a native Rust disk explorer for Windows, Linux, and macOS. Scan a drive, follow the biggest block into its folder, and jump straight to the file in your desktop file manager. Use **Cleaner** to review old caches by app and **Installed apps** to see what’s installed and choose what to uninstall.
 
-[Download SpaceWiz](https://github.com/Linkek/SpaceWiz/releases/latest) · [Explore your disk](#get-started) · [Clean temporary files](#clean-temporary-files) · [Terminal scanner](#terminal-scanner)
+[Download SpaceWiz](https://github.com/Linkek/SpaceWiz/releases/latest) · [Explore your disk](#get-started) · [Review caches](#review-caches) · [Manage installed apps](#manage-installed-apps) · [Terminal scanner](#terminal-scanner)
 
 ![SpaceWiz showing a full-window treemap with folder previews, breadcrumbs, and Map and List tabs](docs/spacewiz-map.png)
 
@@ -46,11 +46,35 @@ install -Dm644 share/icons/hicolor/scalable/apps/org.spacewiz.SpaceWiz.svg ~/.lo
 | `Backspace` | Go up a folder when typing focus is clear |
 | `Esc` | Dismiss search or item details |
 
-## Clean temporary files
+## Review caches
 
-Open **Cleaner → Preview files**. The preview looks at the top level of the listed temporary folders. It includes nonempty `.tmp`, `.temp`, and `.dmp` files owned by your account and last modified at least seven days ago. Directories, symbolic links, junctions and files with multiple hard links are excluded. Your Explorer scan and Cleaner locations are independent.
+1. Open **Cleaner → Sources**. Temporary folders are selected initially. Check categories or individual sources you want to inspect, or choose **Include all caches**. SpaceWiz discovers recognized locations for your account independently of any disk scan.
+2. Choose **Preview**. The results show eligible file counts and logical bytes by source. Click a source name to inspect its files. Each deletion checkbox starts empty. A partial preview tells you when a limit interrupted inspection. Preview fewer sources to narrow the search.
+3. Close the affected apps, check the files or sources you want to clear, and choose **Review deletion…**. The confirmation shows paths, total size and what may need rebuilding. **Confirmed cleanup permanently deletes the selected files and bypasses the Recycle Bin or Trash.**
 
-Every file starts unchecked. Close apps that may still use the files, select the ones you recognize, and choose **Review deletion…** to review their paths and total. **Deletion is permanent and bypasses the Recycle Bin or Trash.** SpaceWiz rechecks each selected file before removal and reports the result. On Linux and macOS, if a file changes during removal and cannot be returned to its original name, cleanup stops and shows its recovery path. The byte total measures logical file sizes.
+SpaceWiz checks for nonempty regular files owned by your account and last modified at least seven days ago. It skips symlinks, junctions and files with multiple hard links, keeps the directories, and rechecks file identity before removal. On Linux and macOS, if a changed file needs recovery, cleanup stops and shows its preserved path. Logical bytes can differ from the disk space you regain.
+
+| What you can preview | Examples |
+| --- | --- |
+| Temporary files | Old `.tmp`, `.temp` and `.dmp` files directly inside recognized temporary folders |
+| Browser and desktop app caches | Chrome, Edge, Brave, Firefox, Codex Desktop, Claude Desktop, Discord and VS Code web or graphics caches, where recognized. Browser profiles appear separately. [Locations and sources](docs/cache-browser-sources.md) |
+| Graphics and thumbnails | Windows DirectX, NVIDIA, AMD and Intel shader caches, Windows Explorer thumbnails, and Linux Mesa and NVIDIA caches. Games can stutter while shaders recompile. [Locations and sources](docs/cache-graphics-sources.md) |
+| Developer tools | Claude Code installer downloads and staging, pip HTTP responses and NuGet HTTP caches. Clearing responses can require a network connection on the next build. [Locations and tool-managed alternatives](docs/cache-developer-sources.md) |
+| Media and launchers | Adobe-generated peak, conformed audio and media index files, Epic Games Launcher web caches, and supported Blender and GIMP thumbnail locations. [Locations and sources](docs/cache-other-sources.md) |
+
+Rules vary by OS and installation layout. Each rule names a specific cache location or filename pattern. Chat histories, credentials, offline web app storage, games, saves and source projects stay outside these rules. On Windows, **Windows storage settings** opens the system’s own cleanup recommendations for operating-system files. [Microsoft’s guide to freeing drive space](https://support.microsoft.com/en-us/windows/experience/storage-filemanagement/free-up-drive-space-in-windows)
+
+## Manage installed apps
+
+Open **Installed apps** to search and sort installed software. Check the apps you want to review, then choose **Review selected…**. Each app has its own action and confirmation in the review. An **Uninstall** button can start removal immediately. **Open system manager** hands control to the platform. Refresh the inventory when you return from an external uninstaller.
+
+| System | Where apps come from | What happens when you act |
+| --- | --- | --- |
+| Windows | Registered desktop applications and current-user Microsoft Store/MSIX apps | Eligible MSI and vendor entries use their registered uninstallers. Eligible Store packages use Windows’ current-user removal API and may lose app-local data. Other entries open Installed apps in Settings. [Windows details](docs/apps-windows-sources.md) |
+| Linux | Flatpak applications, desktop Snaps and visible desktop launchers | Flatpak and Snap use their own removal mechanisms. Snap removal can remove app data. Other desktop entries use the installed software center where available. [Linux details](docs/apps-unix-sources.md#linux) |
+| macOS | App bundles in the system and user Applications folders | Eligible standalone bundles move to Trash. Grouped apps and apps with recognizable vendor uninstallers open in Finder for review. [macOS details](docs/apps-unix-sources.md#macos) |
+
+Some apps have no registered size, and portable executables can be absent from the installed list. Use **Explorer** to find them by their actual disk footprint.
 
 ## What the numbers mean
 

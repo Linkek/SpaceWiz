@@ -1,11 +1,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod apps_ui;
+mod cache_catalog;
 mod cleaner;
 mod cleaner_ui;
 mod file_manager;
 mod finder;
 mod icons;
+mod installed;
 mod treemap;
 mod volumes;
 

@@ -1,7 +1,7 @@
-//! Conservative cleanup of old, direct children of trusted temporary folders.
+//! Conservative cleanup of old temporary files and exact allowlisted cache roots.
 //! Selections retain their root handle and file identity through preview and removal.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
@@ -10,15 +10,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+use crate::cache_catalog::{TargetFilter, TargetKind};
+
 pub const MINIMUM_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_CANDIDATES: usize = 20_000;
 const MAX_INSPECTED: usize = 100_000;
 const MAX_ISSUES: usize = 100;
+const MAX_TARGETS: usize = 512;
+const MAX_DEPTH: usize = 32;
+const MAX_QUEUED_DIRECTORIES: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct CleanupTarget {
     pub name: String,
     pub path: PathBuf,
+    pub kind: TargetKind,
+    pub recursive: bool,
+    pub default_selected: bool,
+    pub discovery_limited: bool,
     root: Arc<Root>,
 }
 
@@ -26,6 +35,12 @@ pub struct CleanupTarget {
 struct Root {
     directory: File,
     path: PathBuf,
+    name: String,
+    kind: TargetKind,
+    filter: TargetFilter,
+    recursive: bool,
+    anchor: Option<Arc<Root>>,
+    ancestors: Vec<DirectoryStamp>,
     #[cfg(windows)]
     owner_sid: Vec<u8>,
 }
@@ -35,9 +50,24 @@ pub struct CleanupEntry {
     pub path: PathBuf,
     pub bytes: u64,
     pub modified: SystemTime,
+    pub target_name: String,
+    pub kind: TargetKind,
     root: Arc<Root>,
     name: OsString,
     identity: Identity,
+    parents: Arc<Vec<DirectoryStamp>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectoryIdentity {
+    device: u64,
+    file: u64,
+}
+
+#[derive(Clone, Debug)]
+struct DirectoryStamp {
+    name: OsString,
+    identity: DirectoryIdentity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +84,8 @@ pub struct CleanupPreview {
     pub issues: Vec<String>,
     pub truncated: bool,
     pub cancelled: bool,
+    /// Roots whose totals are partial because of a limit, error, or cancellation.
+    pub incomplete_targets: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -70,10 +102,32 @@ pub struct CleanupReport {
 
 /// Uses platform locations rather than the process's TMP/TEMP environment.
 pub fn discover_targets() -> Vec<CleanupTarget> {
-    platform::known_paths()
+    let mut targets: Vec<_> = platform::known_paths()
         .into_iter()
         .filter_map(|path| open_target(path).ok())
-        .collect()
+        .collect();
+    let mut seen: HashSet<_> = targets.iter().map(|target| target.path.clone()).collect();
+    let mut anchors = HashMap::new();
+    let mut specs = crate::cache_catalog::discover_cache_roots();
+    specs.sort_by_key(|spec| usize::from(spec.kind == TargetKind::BrowserCache));
+    let mut limited = false;
+    for spec in specs {
+        if targets.len() >= MAX_TARGETS {
+            limited = true;
+            break;
+        }
+        if seen.insert(spec.path.clone())
+            && let Ok(target) = open_cache_target_with_anchors(spec, &mut anchors)
+        {
+            targets.push(target);
+        }
+    }
+    if limited {
+        for target in &mut targets {
+            target.discovery_limited = true;
+        }
+    }
+    targets
 }
 
 fn open_target(path: PathBuf) -> io::Result<CleanupTarget> {
@@ -85,60 +139,279 @@ fn open_target(path: PathBuf) -> io::Result<CleanupTarget> {
     Ok(CleanupTarget {
         name: path.to_string_lossy().into_owned(),
         path,
+        kind: TargetKind::Temporary,
+        recursive: false,
+        default_selected: true,
+        discovery_limited: false,
         root: Arc::new(root),
     })
 }
 
+#[cfg(test)]
+fn open_cache_target(spec: crate::cache_catalog::TargetSpec) -> io::Result<CleanupTarget> {
+    open_cache_target_with_anchors(spec, &mut HashMap::new())
+}
+
+fn open_cache_target_with_anchors(
+    spec: crate::cache_catalog::TargetSpec,
+    anchors: &mut HashMap<PathBuf, Arc<Root>>,
+) -> io::Result<CleanupTarget> {
+    let path: PathBuf = spec.path.components().collect();
+    let anchor_path: PathBuf = spec.anchor.components().collect();
+    if !path.is_absolute()
+        || !anchor_path.is_absolute()
+        || anchor_path.parent().is_none()
+        || spec.kind == TargetKind::Temporary
+    {
+        return Err(changed());
+    }
+    let relative = path.strip_prefix(&anchor_path).map_err(|_| changed())?;
+    let names = direct_components(relative)?;
+    if names.is_empty() || names.len() > MAX_DEPTH {
+        return Err(changed());
+    }
+    let anchor = if let Some(anchor) = anchors.get(&anchor_path) {
+        Arc::clone(anchor)
+    } else {
+        let anchor = Arc::new(platform::open_root(anchor_path.clone())?);
+        anchors.insert(anchor_path, Arc::clone(&anchor));
+        anchor
+    };
+    let mut view = clone_view(&anchor)?;
+    let mut ancestors = Vec::new();
+    for name in names {
+        let directory = platform::open_child_directory(&view, &name)?;
+        ancestors.push(DirectoryStamp {
+            name: name.clone(),
+            identity: platform::directory_identity(&directory)?,
+        });
+        view = child_view(&view, name, directory);
+    }
+    view.path = path.clone();
+    view.name = spec.label.clone();
+    view.kind = spec.kind;
+    view.filter = spec.filter;
+    view.recursive = spec.recursive;
+    view.anchor = Some(anchor);
+    view.ancestors = ancestors;
+    Ok(CleanupTarget {
+        name: spec.label,
+        path,
+        kind: spec.kind,
+        recursive: spec.recursive,
+        default_selected: spec.default_selected,
+        discovery_limited: false,
+        root: Arc::new(view),
+    })
+}
+
+fn direct_components(path: &Path) -> io::Result<Vec<OsString>> {
+    path.components()
+        .map(|component| match component {
+            std::path::Component::Normal(name) => Ok(name.to_os_string()),
+            _ => Err(changed()),
+        })
+        .collect()
+}
+
+fn clone_view(root: &Root) -> io::Result<Root> {
+    Ok(Root {
+        directory: root.directory.try_clone()?,
+        path: root.path.clone(),
+        name: root.name.clone(),
+        kind: root.kind,
+        filter: root.filter,
+        recursive: root.recursive,
+        anchor: None,
+        ancestors: Vec::new(),
+        #[cfg(windows)]
+        owner_sid: root.owner_sid.clone(),
+    })
+}
+
+fn child_view(parent: &Root, name: OsString, directory: File) -> Root {
+    Root {
+        directory,
+        path: parent.path.join(name),
+        name: parent.name.clone(),
+        kind: parent.kind,
+        filter: parent.filter,
+        recursive: parent.recursive,
+        anchor: None,
+        ancestors: Vec::new(),
+        #[cfg(windows)]
+        owner_sid: parent.owner_sid.clone(),
+    }
+}
+
+fn open_view(root: &Root, parents: &[DirectoryStamp]) -> io::Result<Root> {
+    platform::verify_root(root)?;
+    if let Some(anchor) = &root.anchor {
+        let verified = open_view(anchor, &root.ancestors)?;
+        if platform::directory_identity(&verified.directory)?
+            != platform::directory_identity(&root.directory)?
+        {
+            return Err(changed());
+        }
+    }
+    let mut view = clone_view(root)?;
+    for parent in parents {
+        let directory = platform::open_child_directory(&view, &parent.name)?;
+        if platform::directory_identity(&directory)? != parent.identity {
+            return Err(changed());
+        }
+        view = child_view(&view, parent.name.clone(), directory);
+    }
+    Ok(view)
+}
+
+fn root_allows(root: &Root, name: &std::ffi::OsStr) -> bool {
+    if name.to_string_lossy().starts_with(".spacewiz-clean-") {
+        return false;
+    }
+    if root.kind == TargetKind::Temporary {
+        allowed_name(name)
+    } else {
+        root.filter.allows(name)
+    }
+}
+
+fn entry_path(entry: &CleanupEntry) -> PathBuf {
+    let mut path = entry.root.path.clone();
+    for parent in entry.parents.iter() {
+        path.push(&parent.name);
+    }
+    path.push(&entry.name);
+    path
+}
+
 /// Safe to run on a worker thread. Links, directories, hardlinks, zero-length
-/// files, recent files, and extensions outside tmp/temp/dmp are excluded.
+/// files and recent files are excluded. Temporary roots stay shallow and apply
+/// a suffix allowlist. Cache roots use their catalog filter and recursion policy.
 pub fn preview(targets: &[CleanupTarget], cancelled: &AtomicBool) -> CleanupPreview {
+    preview_limited(targets, cancelled, MAX_INSPECTED)
+}
+
+fn preview_limited(
+    targets: &[CleanupTarget],
+    cancelled: &AtomicBool,
+    inspection_limit: usize,
+) -> CleanupPreview {
     let mut result = CleanupPreview::default();
-    'targets: for target in targets {
+    let mut inspected = 0;
+    let mut completed = HashSet::new();
+    'targets: for target in targets.iter().take(MAX_TARGETS) {
         if cancelled.load(Ordering::Relaxed) {
             result.cancelled = true;
             break;
         }
-        let (names, truncated) = match platform::names(&target.root, cancelled) {
-            Ok(names) => names,
-            Err(error) => {
-                push_issue(&mut result.issues, &target.root.path, error);
-                continue;
-            }
-        };
-        result.truncated |= truncated;
-        for name in names {
+        let mut pending = VecDeque::from([Arc::new(Vec::new())]);
+        let mut incomplete = false;
+        while let Some(parents) = pending.pop_front() {
             if cancelled.load(Ordering::Relaxed) {
                 result.cancelled = true;
-                break;
+                break 'targets;
             }
-            if !allowed_name(&name) {
-                continue;
-            }
-            let identity = match platform::inspect(&target.root, &name, false) {
-                Ok(Some(identity)) if old_enough(identity.modified) && identity.bytes > 0 => {
-                    identity
-                }
-                Ok(_) => continue,
+            let view = match open_view(&target.root, &parents) {
+                Ok(view) => view,
                 Err(error) => {
-                    push_issue(&mut result.issues, &target.root.path.join(&name), error);
+                    push_issue(&mut result.issues, &target.root.path, error);
+                    incomplete = true;
                     continue;
                 }
             };
-            result.entries.push(CleanupEntry {
-                path: target.root.path.join(&name),
-                bytes: identity.bytes,
-                modified: identity.modified,
-                root: Arc::clone(&target.root),
-                name,
-                identity,
-            });
-            if result.entries.len() >= MAX_CANDIDATES {
+            let remaining = inspection_limit - inspected;
+            if remaining == 0 {
+                result.truncated = true;
+                break 'targets;
+            }
+            let (names, truncated) = match platform::names(&view, cancelled, remaining) {
+                Ok(names) => names,
+                Err(error) => {
+                    push_issue(&mut result.issues, &target.root.path, error);
+                    incomplete = true;
+                    continue;
+                }
+            };
+            result.truncated |= truncated;
+            incomplete |= truncated;
+            for name in names {
+                inspected += 1;
+                if cancelled.load(Ordering::Relaxed) {
+                    result.cancelled = true;
+                    break;
+                }
+                if name.to_string_lossy().starts_with(".spacewiz-clean-") {
+                    continue;
+                }
+                if target.root.recursive {
+                    match platform::candidate_directory(&view, &name) {
+                        Ok(Some(identity)) => {
+                            if parents.len() >= MAX_DEPTH || pending.len() >= MAX_QUEUED_DIRECTORIES
+                            {
+                                result.truncated = true;
+                                incomplete = true;
+                            } else {
+                                let mut child_parents = (*parents).clone();
+                                child_parents.push(DirectoryStamp { name, identity });
+                                pending.push_back(Arc::new(child_parents));
+                            }
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            push_issue(&mut result.issues, &view.path.join(&name), error);
+                            incomplete = true;
+                            continue;
+                        }
+                    }
+                }
+                if !root_allows(&target.root, &name) {
+                    continue;
+                }
+                let identity = match platform::inspect(&view, &name, false) {
+                    Ok(Some(identity)) if old_enough(identity.modified) && identity.bytes > 0 => {
+                        identity
+                    }
+                    Ok(_) => continue,
+                    Err(error) => {
+                        push_issue(&mut result.issues, &view.path.join(&name), error);
+                        incomplete = true;
+                        continue;
+                    }
+                };
+                result.entries.push(CleanupEntry {
+                    path: view.path.join(&name),
+                    bytes: identity.bytes,
+                    modified: identity.modified,
+                    target_name: target.name.clone(),
+                    kind: target.kind,
+                    root: Arc::clone(&target.root),
+                    name,
+                    identity,
+                    parents: Arc::clone(&parents),
+                });
+                if result.entries.len() >= MAX_CANDIDATES {
+                    result.truncated = true;
+                    break 'targets;
+                }
+            }
+            if inspected >= inspection_limit {
                 result.truncated = true;
                 break 'targets;
             }
         }
+        if !incomplete && !cancelled.load(Ordering::Relaxed) {
+            completed.insert(target.root.path.clone());
+        }
     }
+    result.truncated |= targets.len() > MAX_TARGETS;
     result.cancelled |= cancelled.load(Ordering::Relaxed);
+    result.incomplete_targets = targets
+        .iter()
+        .filter(|target| !completed.contains(&target.root.path))
+        .map(|target| target.path.clone())
+        .collect();
     result
         .entries
         .sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then(a.path.cmp(&b.path)));
@@ -158,13 +431,27 @@ pub fn clean(selected: &[CleanupEntry], cancelled: &AtomicBool) -> CleanupReport
             report.skipped_files += selected.len() - index;
             break;
         }
-        let key = (entry.root.path.clone(), entry.name.clone());
+        let key = (
+            entry.root.path.clone(),
+            entry
+                .parents
+                .iter()
+                .map(|parent| &parent.name)
+                .collect::<PathBuf>(),
+            entry.name.clone(),
+        );
         if !seen.insert(key) {
             report.skipped_files += 1;
             continue;
         }
-        let result = if allowed_name(&entry.name) && old_enough(entry.identity.modified) {
-            platform::remove(entry, &mut report.retained_files)
+        let result = if root_allows(&entry.root, &entry.name) && old_enough(entry.identity.modified)
+        {
+            open_view(&entry.root, &entry.parents).and_then(|view| {
+                let mut selected = entry.clone();
+                selected.root = Arc::new(view);
+                selected.parents = Arc::new(Vec::new());
+                platform::remove(&selected, &mut report.retained_files)
+            })
         } else {
             Err(io::Error::other("File is outside the cleanup policy"))
         };
@@ -175,11 +462,7 @@ pub fn clean(selected: &[CleanupEntry], cancelled: &AtomicBool) -> CleanupReport
             }
             Err(error) => {
                 report.skipped_files += 1;
-                push_issue(
-                    &mut report.issues,
-                    &entry.root.path.join(&entry.name),
-                    error,
-                );
+                push_issue(&mut report.issues, &entry_path(entry), error);
             }
         }
         if !report.retained_files.is_empty() {
@@ -237,7 +520,10 @@ pub(crate) fn fixture_entry(path: PathBuf, bytes: u64) -> CleanupEntry {
         path,
         bytes,
         modified,
+        target_name: target.name.clone(),
+        kind: target.kind,
         root: target.root,
+        parents: Arc::new(Vec::new()),
         identity: Identity {
             device: u64::MAX,
             file: u64::MAX,
@@ -288,6 +574,35 @@ mod tests {
 
         fn target(&self) -> CleanupTarget {
             open_target(self.0.clone()).unwrap()
+        }
+
+        fn directory(&self, relative: &str) -> PathBuf {
+            let mut path = self.0.clone();
+            for name in Path::new(relative).components() {
+                path.push(name);
+                fs::create_dir_all(&path).unwrap();
+                #[cfg(windows)]
+                platform::set_fixture_owner(&path).unwrap();
+            }
+            path
+        }
+
+        fn cache_target(
+            &self,
+            relative: &str,
+            recursive: bool,
+            filter: TargetFilter,
+        ) -> CleanupTarget {
+            open_cache_target(crate::cache_catalog::TargetSpec {
+                label: "Fixture cache".into(),
+                path: self.0.join(relative),
+                anchor: self.0.clone(),
+                kind: TargetKind::AppCache,
+                recursive,
+                default_selected: false,
+                filter,
+            })
+            .unwrap()
         }
     }
 
@@ -382,6 +697,231 @@ mod tests {
         let root = PathBuf::from("/");
         assert!(open_target(root).is_err());
         assert!(open_target(PathBuf::from("relative")).is_err());
+    }
+
+    #[test]
+    fn nested_caches_are_opt_in_and_temporary_roots_stay_shallow() {
+        let fixture = Fixture::new();
+        fixture.directory("cache/nested");
+        let nested = fixture.old_file("cache/nested/old-cache.bin", 19);
+        let direct = fixture.old_file("cache/direct.bin", 11);
+        let document = fixture.old_file("document.txt", 31);
+        fixture.file("cache/nested/recent.bin", 7);
+        let cancelled = AtomicBool::new(false);
+        let temporary = preview(&[fixture.target()], &cancelled);
+        assert!(temporary.entries.is_empty());
+        let target = fixture.cache_target("cache", true, TargetFilter::All);
+        assert!(!target.default_selected);
+        let cache = preview(&[target], &cancelled);
+        assert_eq!(cache.entries.len(), 2, "{:?}", cache.issues);
+        assert!(cache.incomplete_targets.is_empty());
+        let report = clean(&cache.entries, &cancelled);
+        assert_eq!(
+            (report.deleted_files, report.freed_bytes),
+            (2, 30),
+            "{:?}",
+            report.issues
+        );
+        assert!(!nested.exists());
+        assert!(!direct.exists());
+        assert!(document.exists());
+        assert!(fixture.0.join("cache/nested").is_dir());
+        assert!(fixture.0.join("cache/nested/recent.bin").exists());
+    }
+
+    #[test]
+    fn changed_nested_parent_invalidates_selection() {
+        let fixture = Fixture::new();
+        fixture.directory("cache/nested");
+        fixture.old_file("cache/nested/selected.bin", 19);
+        let target = fixture.cache_target("cache", true, TargetFilter::All);
+        let cancelled = AtomicBool::new(false);
+        let cache = preview(&[target], &cancelled);
+        fs::rename(
+            fixture.0.join("cache/nested"),
+            fixture.0.join("cache/original"),
+        )
+        .unwrap();
+        fixture.directory("cache/nested");
+        let replacement = fixture.old_file("cache/nested/selected.bin", 19);
+        let report = clean(&cache.entries, &cancelled);
+        assert_eq!((report.deleted_files, report.skipped_files), (0, 1));
+        assert!(replacement.exists());
+        assert!(fixture.0.join("cache/original/selected.bin").exists());
+    }
+
+    #[test]
+    fn exact_filename_filter_preserves_other_files_in_mixed_directory() {
+        let fixture = Fixture::new();
+        fixture.directory("mixed");
+        let allowed = fixture.old_file("mixed/cache.db", 7);
+        let user_data = fixture.old_file("mixed/documents.db", 31);
+        let filter = TargetFilter::FileName(|name| name == "cache.db");
+        let target = fixture.cache_target("mixed", false, filter);
+        let cancelled = AtomicBool::new(false);
+        let cache = preview(&[target], &cancelled);
+        assert_eq!(cache.entries.len(), 1);
+        let report = clean(&cache.entries, &cancelled);
+        assert_eq!(report.deleted_files, 1);
+        assert!(!allowed.exists());
+        assert!(user_data.exists());
+    }
+
+    #[test]
+    fn global_inspection_limit_marks_current_and_remaining_sources_partial() {
+        let fixture = Fixture::new();
+        fixture.directory("first");
+        fixture.directory("second");
+        for folder in ["first", "second"] {
+            fixture.old_file(&format!("{folder}/a.bin"), 7);
+            fixture.old_file(&format!("{folder}/b.bin"), 11);
+        }
+        let targets = vec![
+            fixture.cache_target("first", true, TargetFilter::All),
+            fixture.cache_target("second", true, TargetFilter::All),
+        ];
+        let cache = preview_limited(&targets, &AtomicBool::new(false), 3);
+        assert!(cache.truncated);
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.incomplete_targets, vec![fixture.0.join("second")]);
+    }
+
+    #[test]
+    fn deep_cache_traversal_is_bounded() {
+        let fixture = Fixture::new();
+        let relative = format!("cache/{}", vec!["d"; MAX_DEPTH + 1].join("/"));
+        fixture.directory(&relative);
+        fixture.old_file(&format!("{relative}/preserved.bin"), 7);
+        let target = fixture.cache_target("cache", true, TargetFilter::All);
+        let cache = preview(&[target], &AtomicBool::new(false));
+        assert!(cache.truncated);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.incomplete_targets, vec![fixture.0.join("cache")]);
+    }
+
+    fn directory_link(path: &Path, destination: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(destination, path).unwrap();
+        #[cfg(windows)]
+        {
+            let result = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(path.components().collect::<PathBuf>())
+                .arg(destination.components().collect::<PathBuf>())
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn redirected_catalog_ancestor_is_refused() {
+        let fixture = Fixture::new();
+        fixture.directory("actual/Cache");
+        let preserved = fixture.old_file("actual/Cache/preserved.bin", 19);
+        directory_link(&fixture.0.join("redirect"), &fixture.0.join("actual"));
+        let result = open_cache_target(crate::cache_catalog::TargetSpec {
+            label: "Redirected cache".into(),
+            path: fixture.0.join("redirect/Cache"),
+            anchor: fixture.0.clone(),
+            kind: TargetKind::AppCache,
+            recursive: true,
+            default_selected: false,
+            filter: TargetFilter::All,
+        });
+        assert!(result.is_err());
+        assert!(preserved.exists());
+    }
+
+    #[test]
+    fn redirected_nested_parent_is_refused_even_when_pointing_to_same_file() {
+        let fixture = Fixture::new();
+        fixture.directory("cache/nested");
+        fixture.old_file("cache/nested/selected.bin", 19);
+        let target = fixture.cache_target("cache", true, TargetFilter::All);
+        let cancelled = AtomicBool::new(false);
+        let cache = preview(&[target], &cancelled);
+        fs::rename(
+            fixture.0.join("cache/nested"),
+            fixture.0.join("cache/original"),
+        )
+        .unwrap();
+        directory_link(
+            &fixture.0.join("cache/nested"),
+            &fixture.0.join("cache/original"),
+        );
+        let report = clean(&cache.entries, &cancelled);
+        assert_eq!((report.deleted_files, report.skipped_files), (0, 1));
+        assert!(fixture.0.join("cache/original/selected.bin").exists());
+    }
+
+    #[test]
+    fn recovery_directories_and_hardlinks_are_excluded_from_cache_preview() {
+        let fixture = Fixture::new();
+        fixture.directory("cache/.spacewiz-clean-retained");
+        let recovery = fixture.old_file("cache/.spacewiz-clean-retained/preserved.bin", 19);
+        let linked = fixture.old_file("cache/linked.bin", 11);
+        fs::hard_link(&linked, fixture.0.join("cache/alias.bin")).unwrap();
+        let target = fixture.cache_target("cache", true, TargetFilter::All);
+        let cache = preview(&[target], &AtomicBool::new(false));
+        assert!(cache.entries.is_empty());
+        assert!(recovery.exists());
+        assert!(linked.exists());
+    }
+
+    #[test]
+    fn cancelled_cache_preview_marks_sources_partial() {
+        let fixture = Fixture::new();
+        fixture.directory("cache");
+        fixture.old_file("cache/selected.bin", 19);
+        let target = fixture.cache_target("cache", true, TargetFilter::All);
+        let cache = preview(&[target], &AtomicBool::new(true));
+        assert!(cache.cancelled);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.incomplete_targets, vec![fixture.0.join("cache")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_catalog_ancestor_invalidates_existing_preview_and_refresh() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        fixture.directory("application/Cache");
+        fixture.old_file("application/Cache/selected.bin", 19);
+        let target = fixture.cache_target("application/Cache", true, TargetFilter::All);
+        let cancelled = AtomicBool::new(false);
+        let cache = preview(std::slice::from_ref(&target), &cancelled);
+        fs::rename(fixture.0.join("application"), fixture.0.join("original")).unwrap();
+        symlink(fixture.0.join("original"), fixture.0.join("application")).unwrap();
+        let refreshed = preview(&[target], &cancelled);
+        assert!(refreshed.entries.is_empty());
+        assert_eq!(
+            refreshed.incomplete_targets,
+            vec![fixture.0.join("application/Cache")]
+        );
+        let report = clean(&cache.entries, &cancelled);
+        assert_eq!((report.deleted_files, report.skipped_files), (0, 1));
+        assert!(fixture.0.join("original/Cache/selected.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_cache_root_invalidates_discovered_target() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        fixture.directory("cache");
+        fixture.old_file("cache/selected.bin", 19);
+        let target = fixture.cache_target("cache", true, TargetFilter::All);
+        fs::rename(fixture.0.join("cache"), fixture.0.join("original")).unwrap();
+        symlink(fixture.0.join("original"), fixture.0.join("cache")).unwrap();
+        let cache = preview(&[target], &AtomicBool::new(false));
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.incomplete_targets, vec![fixture.0.join("cache")]);
+        assert!(fixture.0.join("original/selected.bin").exists());
     }
 
     #[cfg(unix)]
@@ -524,12 +1064,80 @@ mod platform {
         }
         Ok(Root {
             directory,
+            name: path.to_string_lossy().into_owned(),
             path,
             owner_sid,
+            kind: TargetKind::Temporary,
+            filter: TargetFilter::All,
+            recursive: false,
+            anchor: None,
+            ancestors: Vec::new(),
         })
     }
 
-    pub fn names(root: &Root, cancelled: &AtomicBool) -> io::Result<(Vec<OsString>, bool)> {
+    pub fn directory_identity(directory: &File) -> io::Result<DirectoryIdentity> {
+        let info = information(directory)?;
+        Ok(DirectoryIdentity {
+            device: info.dwVolumeSerialNumber as u64,
+            file: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+        })
+    }
+
+    pub fn verify_root(root: &Root) -> io::Result<()> {
+        let current = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&root.path)?;
+        let info = information(&current)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || directory_identity(&current)? != directory_identity(&root.directory)?
+            || !owned_by(&current, &root.owner_sid)?
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    pub fn open_child_directory(root: &Root, name: &std::ffi::OsStr) -> io::Result<File> {
+        let root_path = final_path(&root.directory)?;
+        let directory = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | READ_CONTROL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(root_path.join(name))?;
+        let info = information(&directory)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !owned_by(&directory, &root.owner_sid)?
+            || final_path(&directory)?.parent() != Some(final_path(&root.directory)?.as_path())
+            || directory_identity(&directory)?.device != directory_identity(&root.directory)?.device
+        {
+            return Err(changed());
+        }
+        Ok(directory)
+    }
+
+    pub fn candidate_directory(
+        root: &Root,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<Option<DirectoryIdentity>> {
+        use std::os::windows::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(final_path(&root.directory)?.join(name))?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(None);
+        }
+        Ok(Some(directory_identity(&open_child_directory(
+            root, name,
+        )?)?))
+    }
+
+    pub fn names(
+        root: &Root,
+        cancelled: &AtomicBool,
+        limit: usize,
+    ) -> io::Result<(Vec<OsString>, bool)> {
         // Resolve the held directory rather than the original potentially renamed
         // path. Candidate handles are checked against this same directory.
         let mut names = Vec::new();
@@ -538,7 +1146,7 @@ mod platform {
                 break;
             }
             names.push(entry?.file_name());
-            if names.len() >= MAX_INSPECTED {
+            if names.len() >= limit {
                 return Ok((names, true));
             }
         }
@@ -789,10 +1397,86 @@ mod platform {
                 "Temporary folder has an unsafe owner or permissions",
             ));
         }
-        Ok(Root { directory, path })
+        Ok(Root {
+            directory,
+            name: path.to_string_lossy().into_owned(),
+            path,
+            kind: TargetKind::Temporary,
+            filter: TargetFilter::All,
+            recursive: false,
+            anchor: None,
+            ancestors: Vec::new(),
+        })
     }
 
-    pub fn names(root: &Root, cancelled: &AtomicBool) -> io::Result<(Vec<OsString>, bool)> {
+    pub fn directory_identity(directory: &File) -> io::Result<DirectoryIdentity> {
+        let metadata = directory.metadata()?;
+        Ok(DirectoryIdentity {
+            device: metadata.dev(),
+            file: metadata.ino(),
+        })
+    }
+
+    pub fn verify_root(root: &Root) -> io::Result<()> {
+        if !root_still_matches(root)? {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    pub fn open_child_directory(root: &Root, name: &std::ffi::OsStr) -> io::Result<File> {
+        let name = name_bytes(name)?;
+        let descriptor = unsafe {
+            libc::openat(
+                root.directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if descriptor < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let directory = unsafe { File::from_raw_fd(descriptor) };
+        let metadata = directory.metadata()?;
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.dev() != root.directory.metadata()?.dev()
+        {
+            return Err(changed());
+        }
+        Ok(directory)
+    }
+
+    pub fn candidate_directory(
+        root: &Root,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<Option<DirectoryIdentity>> {
+        let name_bytes = name_bytes(name)?;
+        let mut status: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                root.directory.as_raw_fd(),
+                name_bytes.as_ptr(),
+                &mut status,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if status.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Ok(None);
+        }
+        Ok(Some(directory_identity(&open_child_directory(
+            root, name,
+        )?)?))
+    }
+
+    pub fn names(
+        root: &Root,
+        cancelled: &AtomicBool,
+        limit: usize,
+    ) -> io::Result<(Vec<OsString>, bool)> {
         // A fresh open file description gives concurrent previews independent
         // enumeration offsets while staying anchored to the retained directory.
         let duplicate = unsafe {
@@ -831,7 +1515,7 @@ mod platform {
                 continue;
             }
             names.push(OsString::from_vec(bytes.to_vec()));
-            if names.len() >= MAX_INSPECTED {
+            if names.len() >= limit {
                 return Ok((names, true));
             }
         }

@@ -1,0 +1,18 @@
+# Launcher, media and thumbnail caches
+
+| Target | Locations | Files eligible for review |
+|---|---|---|
+| Epic Games Launcher web cache | Windows `%LOCALAPPDATA%/EpicGamesLauncher/Saved/{webcache,webcache_4147,webcache_4430}` and macOS `~/Library/Caches/com.epicgames.EpicGamesLauncher/webcache` | `Cache`, `Code Cache` and `GPUCache` within the documented legacy launcher profile or its `Default` subprofile |
+| Adobe media cache | Windows `%APPDATA%/Adobe/Common` and macOS `~/Library/Application Support/Adobe/Common` | Direct `.pek`, `.cfa` and `.ims` files in `Media Cache Files` and `Peak Files` |
+| Blender file browser thumbnails | Windows and macOS `~/.thumbnails` | Direct PNG files named with a 32-character hexadecimal hash in `normal`, `large` and `fail/blender`. On Linux, Blender uses the freedesktop desktop thumbnail cache. |
+| GIMP thumbnails | macOS `~/Library/Caches/org.freedesktop.thumbnails` | Direct PNG thumbnail hashes in `normal` and `large`. On Linux, GIMP uses the freedesktop desktop thumbnail cache. |
+
+Epic documents the legacy launcher locations and asks users to exit the launcher before clearing its web cache. SpaceWiz targets the embedded Chromium cache leaves to avoid launcher settings, sign-in state, game installs and saves. The launcher may fetch assets again on first use. Epic Launcher Preview has its own **Clear and restart** command under **Settings** → **Cached data**. [Epic Games support](https://www.epicgames.com/help/c-32735058/c-36403860/pc-a20673770), [Chromium disk cache](https://www.chromium.org/developers/design-documents/network-stack/disk-cache/).
+
+Adobe stores generated peak files, conformed audio and media indexes in the two cache folders. Adobe supports age-based deletion of these three extensions and advises exiting Premiere before manual cleanup. Close other Adobe apps that share the cache as well. Media may be reconformed or reindexed when it is next opened. Project-adjacent cache files, shared metadata databases and custom cache locations are outside these default rules. [Manual Adobe cache cleanup](https://helpx.adobe.com/premiere/desktop/troubleshooting/media-issues/delete-media-cache-files-manually.html), [Adobe age-based cache management](https://helpx.adobe.com/premiere/desktop/troubleshooting/media-issues/automatically-manage-your-media-cache-files.html), [Adobe shared cache documentation](https://helpx.adobe.com/after-effects/desktop/memory-storage-performance/memory-and-storage/memory-storage1.html).
+
+Blender hashes the source URI to name each thumbnail and recreates missing previews from source files. Its file browser also caches failed thumbnail attempts as miniature PNGs. The same filename check applies to those entries. [Blender 5.0 thumbnail implementation](https://github.com/blender/blender/blob/v5.0.0/source/blender/imbuf/intern/thumbs.cc).
+
+GIMP builds its macOS thumbnail path from the user's system caches directory. The thumbnail library uses per-file URI hashes and supports removing generated thumbnails individually. [GIMP thumbnail implementation](https://sources.debian.org/src/gimp/3.2.8-1/libgimpthumb/gimpthumb-utils.c).
+
+JetBrains IDE system directories hold Local History alongside regenerable indexes. The IDE provides **File** → **Invalidate Caches** to coordinate rebuilding and gives Local History its own opt-in action. SpaceWiz leaves the IDE's system directories to that workflow. Diagnostic logs, recovery data and user-generated exports have independent retention needs. [JetBrains local history](https://www.jetbrains.com/help/idea/local-history.html), [JetBrains cache invalidation](https://www.jetbrains.com/help/idea/invalidate-caches.html).

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::file_manager::reveal;
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Stroke, Vec2};
 
+use crate::apps_ui::InstalledAppsUi;
 use crate::cleaner_ui::CleanerUi;
 use crate::icons::{self, Icon};
 use crate::scanner::{NodeKind, ScanHandle, ScanOptions, ScanTree};
@@ -96,6 +97,7 @@ enum Workspace {
     #[default]
     Explorer,
     Cleaner,
+    Apps,
 }
 
 struct Navigation {
@@ -157,6 +159,7 @@ pub struct SpaceWizApp {
     volume_discovery: Option<Receiver<Vec<Volume>>>,
     workspace: Workspace,
     cleaner: CleanerUi,
+    apps: InstalledAppsUi,
     navigation: Navigation,
     show_scan_dialog: bool,
     focus_filter: bool,
@@ -216,6 +219,7 @@ impl SpaceWizApp {
             volume_discovery: None,
             workspace: Workspace::Explorer,
             cleaner: CleanerUi::default(),
+            apps: InstalledAppsUi::default(),
             navigation: Navigation::default(),
             show_scan_dialog: false,
             focus_filter: false,
@@ -491,6 +495,10 @@ impl SpaceWizApp {
                     if tab_button(ui, self.workspace == Workspace::Cleaner, "Cleaner").clicked() {
                         self.workspace = Workspace::Cleaner;
                     }
+                    if tab_button(ui, self.workspace == Workspace::Apps, "Installed apps").clicked()
+                    {
+                        self.workspace = Workspace::Apps;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
@@ -691,7 +699,7 @@ impl SpaceWizApp {
     }
 
     fn status_bar(&mut self, root_ui: &mut egui::Ui) {
-        if self.workspace == Workspace::Cleaner
+        if self.workspace != Workspace::Explorer
             && self.scan.as_ref().is_none_or(|scan| scan.is_finished())
             && self.message.is_none()
         {
@@ -1526,6 +1534,8 @@ impl eframe::App for SpaceWizApp {
             .show_inside(root_ui, |ui| {
                 if self.workspace == Workspace::Cleaner {
                     self.cleaner.show(ui);
+                } else if self.workspace == Workspace::Apps {
+                    self.apps.show(ui);
                 } else if self.scan.is_none() {
                     self.empty(ui);
                 } else {

@@ -1,0 +1,611 @@
+use super::{ActionKind, InstalledApp, Inventory, Outcome};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const FLATPAK: &str = "/usr/bin/flatpak";
+const SNAP_SOCKET: &str = "/run/snapd.socket";
+const FLATPAK_COLUMNS: &str = "--columns=installation,ref:full,active,name,version,size";
+const SOURCE_DESKTOP: &str = "Desktop entry";
+const SOURCE_FLATPAK: &str = "Flatpak";
+const SOURCE_SNAP: &str = "Snap";
+
+pub(super) fn inventory() -> Result<Inventory, String> {
+    let mut list = Inventory::default();
+    if Path::new(FLATPAK).is_file() {
+        match flatpak_apps() {
+            Ok(apps) => list.apps.extend(apps),
+            Err(error) => list.warnings.push(error),
+        }
+    }
+    if fs::metadata(SNAP_SOCKET).is_ok_and(|metadata| metadata.file_type().is_socket()) {
+        match snap_apps() {
+            Ok(apps) => list.apps.extend(apps),
+            Err(error) => list.warnings.push(error),
+        }
+    }
+    list.apps.extend(desktop_apps());
+    Ok(list)
+}
+
+pub(super) fn uninstall(app: &InstalledApp) -> Result<Outcome, String> {
+    match (app.source.as_str(), app.action) {
+        (SOURCE_FLATPAK, ActionKind::Uninstall) => uninstall_flatpak(app),
+        (SOURCE_SNAP, ActionKind::Uninstall) => uninstall_snap(app),
+        (SOURCE_DESKTOP, ActionKind::Manage) => manage_desktop(app),
+        _ => Err("This app has no supported removal action.".into()),
+    }
+}
+
+fn flatpak_apps() -> Result<Vec<InstalledApp>, String> {
+    let mut output = flatpak_list(true)?;
+    if !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("--bytes") {
+        output = flatpak_list(false)?;
+    }
+    if !output.status.success() {
+        return Err(command_error("Flatpak could not list apps", &output));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(flatpak_row)
+        .collect())
+}
+
+fn flatpak_list(exact_bytes: bool) -> Result<Output, String> {
+    let mut command = Command::new(FLATPAK);
+    command
+        .env("LC_ALL", "C.UTF-8")
+        .args(["list", "--app", FLATPAK_COLUMNS]);
+    if exact_bytes {
+        command.arg("--bytes");
+    }
+    command
+        .output()
+        .map_err(|error| format!("Could not start Flatpak: {error}"))
+}
+
+fn flatpak_row(line: &str) -> Option<InstalledApp> {
+    let mut fields = line.split('\t');
+    let installation = fields.next()?;
+    let flag = flatpak_installation_flag(installation)?;
+    let (reference, name_id) = flatpak_ref(fields.next()?)?;
+    let commit = fields.next()?;
+    if commit.len() < 12 || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let name = fields.next()?.trim();
+    let version = fields.next()?.trim();
+    let size = fields.next()?.trim();
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(InstalledApp {
+        id: format!("{installation}:{reference}:{commit}"),
+        name: if name.is_empty() { name_id } else { name }.into(),
+        version: version.into(),
+        publisher: String::new(),
+        source: SOURCE_FLATPAK.into(),
+        scope: match flag.as_str() {
+            "--user" => "Current user".into(),
+            "--system" => "System".into(),
+            _ => installation.into(),
+        },
+        size_bytes: flatpak_size(size),
+        action: ActionKind::Uninstall,
+        review: format!(
+            "Flatpak will uninstall {reference} from {installation} and keep its app data."
+        ),
+    })
+}
+
+fn flatpak_installation_flag(installation: &str) -> Option<String> {
+    match installation {
+        "user" => Some("--user".into()),
+        "system" => Some("--system".into()),
+        other => {
+            let name = other.strip_prefix("system (")?.strip_suffix(')')?;
+            if !valid_ref_component(name) || name == "default" || name == "user" {
+                return None;
+            }
+            Some(format!("--installation={name}"))
+        }
+    }
+}
+
+fn valid_ref_component(component: &str) -> bool {
+    component.len() <= 255
+        && component
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && component
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+fn flatpak_ref(partial: &str) -> Option<(String, &str)> {
+    let partial = partial.strip_prefix("app/").unwrap_or(partial);
+    let mut parts = partial.split('/');
+    let app = parts.next()?;
+    let arch = parts.next()?;
+    let branch = parts.next()?;
+    if parts.next().is_some()
+        || app.split('.').count() < 3
+        || !app.split('.').all(valid_ref_component)
+        || !valid_ref_component(arch)
+        || !valid_ref_component(branch)
+    {
+        return None;
+    }
+    Some((format!("app/{partial}"), app))
+}
+
+fn flatpak_size(size: &str) -> Option<u64> {
+    if let Ok(bytes) = size.parse() {
+        return Some(bytes);
+    }
+    let (number, unit) = size.split_once(char::is_whitespace)?;
+    let number: f64 = number.parse().ok()?;
+    let multiplier = match unit.trim() {
+        "bytes" | "byte" | "B" => 1.0,
+        "kB" => 1_000.0,
+        "MB" => 1_000_000.0,
+        "GB" => 1_000_000_000.0,
+        "TB" => 1_000_000_000_000.0,
+        _ => return None,
+    };
+    let bytes = number * multiplier;
+    (bytes.is_finite() && bytes >= 0.0 && bytes < u64::MAX as f64).then(|| bytes.round() as u64)
+}
+
+fn uninstall_flatpak(app: &InstalledApp) -> Result<Outcome, String> {
+    let current = flatpak_apps()?;
+    if !current.iter().any(|entry| entry.id == app.id) {
+        return Err("The Flatpak installation changed. Refresh Apps and review it again.".into());
+    }
+    let (installation, key) = app
+        .id
+        .split_once(':')
+        .ok_or("Invalid Flatpak installation.")?;
+    let (reference, _) = key.split_once(':').ok_or("Invalid Flatpak ref.")?;
+    let flag = flatpak_installation_flag(installation).ok_or("Invalid Flatpak installation.")?;
+    let (reference, _) = flatpak_ref(reference).ok_or("Invalid Flatpak ref.")?;
+    let output = Command::new(FLATPAK)
+        .args([
+            "uninstall",
+            &flag,
+            "--app",
+            "--no-related",
+            "--assumeyes",
+            "--",
+            &reference,
+        ])
+        .output()
+        .map_err(|error| format!("Could not start Flatpak: {error}"))?;
+    if !output.status.success() {
+        return Err(command_error(
+            "Flatpak could not uninstall the app",
+            &output,
+        ));
+    }
+    Ok(Outcome::Removed(format!(
+        "Flatpak uninstalled {}.",
+        app.name
+    )))
+}
+
+fn snap_apps() -> Result<Vec<InstalledApp>, String> {
+    let response = snap_request("/v2/snaps", false)?;
+    let snaps = response["result"]
+        .as_array()
+        .ok_or("Snap did not return an app list.")?;
+    Ok(snaps.iter().filter_map(snap_row).collect())
+}
+
+fn snap_row(snap: &Value) -> Option<InstalledApp> {
+    if snap["type"].as_str()? != "app"
+        || !matches!(snap["status"].as_str()?, "active" | "installed")
+    {
+        return None;
+    }
+    let package = snap["name"].as_str()?;
+    let revision = snap["revision"].as_str()?;
+    if !snap_name_is_valid(package)
+        || !valid_ref_component(revision)
+        || !snap["apps"].as_array()?.iter().any(|entry| {
+            entry["daemon"].as_str().is_none_or(str::is_empty)
+                && entry["desktop-file"].as_str().is_some_and(|path| {
+                    Path::new(path).is_absolute()
+                        && Path::new(path)
+                            .extension()
+                            .is_some_and(|ext| ext == "desktop")
+                })
+        })
+    {
+        return None;
+    }
+    Some(InstalledApp {
+        id: format!("{package}:{revision}"),
+        name: nonempty(&snap["title"]).unwrap_or(package).into(),
+        version: nonempty(&snap["version"]).unwrap_or_default().into(),
+        publisher: nonempty(&snap["publisher"]["display-name"])
+            .unwrap_or_default()
+            .into(),
+        source: SOURCE_SNAP.into(),
+        scope: "System".into(),
+        size_bytes: snap["installed-size"].as_u64(),
+        action: ActionKind::Uninstall,
+        review: format!(
+            "Snap will remove {package}, including its revisions and Snap data. Snap normally keeps a temporary snapshot."
+        ),
+    })
+}
+
+fn nonempty(value: &Value) -> Option<&str> {
+    let value = value.as_str()?.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+fn snap_name_is_valid(name: &str) -> bool {
+    let (base, instance) = name.split_once('_').unwrap_or((name, ""));
+    !base.is_empty()
+        && base.len() <= 40
+        && base
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && base.bytes().any(|byte| byte.is_ascii_lowercase())
+        && !base.starts_with('-')
+        && !base.ends_with('-')
+        && !base.contains("--")
+        && (!name.contains('_') || !instance.is_empty())
+        && instance.len() <= 10
+        && instance
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+fn snap_request(endpoint: &str, remove: bool) -> Result<Value, String> {
+    let stream = UnixStream::connect(SNAP_SOCKET)
+        .map_err(|error| format!("Could not connect to Snap: {error}"))?;
+    let timeout = Duration::from_secs(if remove { 120 } else { 8 });
+    stream
+        .set_read_timeout(Some(timeout))
+        .and_then(|_| stream.set_write_timeout(Some(timeout)))
+        .map_err(|error| format!("Could not configure the Snap connection: {error}"))?;
+    snap_exchange(stream, endpoint, remove)
+}
+
+fn snap_exchange(mut stream: UnixStream, endpoint: &str, remove: bool) -> Result<Value, String> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    const BODY: &str = r#"{"action":"remove"}"#;
+    // HTTP/1.0 uses a connection-delimited response without chunk encoding.
+    // The local socket lets snapd authenticate this process via peer credentials.
+    let request = if remove {
+        format!(
+            "POST {endpoint} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nX-Allow-Interaction: true\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{BODY}",
+            BODY.len()
+        )
+    } else {
+        format!("GET {endpoint} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    };
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("Could not send the Snap request: {error}"))?;
+    let mut response = Vec::new();
+    stream
+        .take(LIMIT + 1)
+        .read_to_end(&mut response)
+        .map_err(|error| format!("Could not read the Snap response: {error}"))?;
+    if response.len() as u64 > LIMIT {
+        return Err("Snap returned a response that was too large.".into());
+    }
+    let body = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .filter(|_| response.starts_with(b"HTTP/1."))
+        .map(|index| &response[index + 4..])
+        .ok_or("Snap returned an invalid HTTP response.")?;
+    serde_json::from_slice(body)
+        .map_err(|error| format!("Snap returned an invalid response: {error}"))
+}
+
+fn uninstall_snap(app: &InstalledApp) -> Result<Outcome, String> {
+    let current = snap_apps()?;
+    if !current.iter().any(|entry| entry.id == app.id) {
+        return Err("The Snap installation changed. Refresh Apps and review it again.".into());
+    }
+    let (package, _) = app.id.split_once(':').ok_or("Invalid Snap package.")?;
+    if !snap_name_is_valid(package) {
+        return Err("Invalid Snap package.".into());
+    }
+    let response = snap_request(&format!("/v2/snaps/{package}"), true)?;
+    if response["type"].as_str() != Some("async") {
+        let error =
+            nonempty(&response["result"]["message"]).unwrap_or("Snap did not authorize removal.");
+        if response["result"]["kind"].as_str() == Some("auth-cancelled") {
+            return Ok(Outcome::Cancelled(error.into()));
+        }
+        return Err(error.into());
+    }
+    let change = response["change"]
+        .as_str()
+        .filter(|id| {
+            !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .ok_or("Snap accepted removal but did not return a change ID.")?;
+    let end = Instant::now() + Duration::from_secs(180);
+    while Instant::now() < end {
+        let status = snap_request(&format!("/v2/changes/{change}"), false);
+        if let Ok(response) = status {
+            let change = &response["result"];
+            if change["ready"].as_bool() == Some(true) {
+                return if change["status"].as_str() == Some("Done") {
+                    Ok(Outcome::Removed(format!("Snap uninstalled {}.", app.name)))
+                } else {
+                    Err(nonempty(&change["err"])
+                        .unwrap_or("Snap could not finish removal.")
+                        .into())
+                };
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    Ok(Outcome::Launched(format!(
+        "Snap is processing removal of {} (change {change}).",
+        app.name
+    )))
+}
+
+fn desktop_apps() -> Vec<InstalledApp> {
+    let home_data = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::home_dir().map(|home| home.join(".local/share")));
+    let system_data = env::var_os("XDG_DATA_DIRS")
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let system_dirs = env::split_paths(&system_data).filter(|path| path.is_absolute());
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+    let store_available = software_center().is_some();
+    for (root, user) in home_data
+        .into_iter()
+        .map(|path| (path, true))
+        .chain(system_dirs.map(|path| (path, false)))
+    {
+        if root.ends_with("flatpak/exports/share") || root == Path::new("/var/lib/snapd/desktop") {
+            continue;
+        }
+        let dir = root.join("applications");
+        walk_desktop_entries(&dir, &dir, 0, &mut |id, path| {
+            if !seen.insert(id.clone()) {
+                return;
+            }
+            let Some(name) = desktop_name(path) else {
+                return;
+            };
+            let action = if !user && store_available {
+                ActionKind::Manage
+            } else {
+                ActionKind::Unavailable
+            };
+            apps.push(InstalledApp {
+                id,
+                name,
+                version: String::new(),
+                publisher: String::new(),
+                source: SOURCE_DESKTOP.into(),
+                scope: if user { "Current user" } else { "System" }.into(),
+                size_bytes: None,
+                action,
+                review: match action {
+                    ActionKind::Manage => {
+                        "Open the system software center to check its removal options.".into()
+                    }
+                    _ => "Use the original installation method to manage this app.".into(),
+                },
+            });
+        });
+    }
+    apps
+}
+
+fn walk_desktop_entries(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    add: &mut impl FnMut(String, &Path),
+) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for item in entries.flatten() {
+        let Ok(kind) = item.file_type() else { continue };
+        let path = item.path();
+        if kind.is_dir() {
+            walk_desktop_entries(root, &path, depth + 1, add);
+        } else if (kind.is_file() || kind.is_symlink())
+            && path.extension().is_some_and(|ext| ext == "desktop")
+            && let Some(relative) = path.strip_prefix(root).ok().and_then(Path::to_str)
+        {
+            add(relative.replace('/', "-"), &path);
+        }
+    }
+}
+
+fn desktop_name(path: &Path) -> Option<String> {
+    const LIMIT: u64 = 128 * 1024;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return None;
+    }
+    let mut data = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut data).ok()?;
+    if data.len() as u64 > LIMIT {
+        return None;
+    }
+    let mut name = None;
+    let mut application = false;
+    let mut launchable = false;
+    let mut in_entry = false;
+    for line in data.lines().map(str::trim) {
+        if line.starts_with('[') {
+            if in_entry {
+                break;
+            }
+            in_entry = line == "[Desktop Entry]";
+        } else if in_entry && let Some((key, value)) = line.split_once('=') {
+            match key.trim() {
+                "Name" if !value.trim().is_empty() => name = Some(value.trim().to_owned()),
+                "Type" => application = value.trim() == "Application",
+                "Exec" if !value.trim().is_empty() => launchable = true,
+                "DBusActivatable" if value.trim() == "true" => launchable = true,
+                "Hidden" | "NoDisplay" if value.trim() == "true" => return None,
+                "X-Flatpak" | "X-SnapInstanceName" => return None,
+                _ => {}
+            }
+        }
+    }
+    if application && launchable {
+        name
+    } else {
+        None
+    }
+}
+
+fn software_center() -> Option<(&'static str, &'static str)> {
+    [
+        ("/usr/bin/gnome-software", "--details"),
+        ("/usr/bin/plasma-discover", ""),
+        ("/usr/bin/snap-store", ""),
+    ]
+    .into_iter()
+    .find(|(path, _)| Path::new(path).is_file())
+}
+
+fn manage_desktop(app: &InstalledApp) -> Result<Outcome, String> {
+    let current = desktop_apps()
+        .into_iter()
+        .find(|entry| {
+            entry.id == app.id && entry.name == app.name && entry.action == ActionKind::Manage
+        })
+        .ok_or("The desktop app changed. Refresh Apps and review it again.")?;
+    let (program, details) =
+        software_center().ok_or("The system software center is unavailable.")?;
+    let mut command = Command::new(program);
+    if !details.is_empty() && valid_ref_component(&current.id) {
+        command.arg(format!("{details}={}", current.id));
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Could not open the system software center: {error}"))?;
+    Ok(Outcome::Launched(
+        "Opened the system software center.".into(),
+    ))
+}
+
+fn command_error(context: &str, output: &Output) -> String {
+    let error = String::from_utf8_lossy(&output.stderr);
+    if error.trim().is_empty() {
+        format!("{context} ({})", output.status)
+    } else {
+        format!("{context}: {}", error.trim())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn flatpak_rows_keep_exact_scope_ref_and_revision() {
+        let row = flatpak_row(
+            "system (extra)\torg.example.Draw/x86_64/stable\t123456abcdef\tDraw\t2.1\t241782",
+        )
+        .unwrap();
+        assert_eq!(
+            row.id,
+            "system (extra):app/org.example.Draw/x86_64/stable:123456abcdef"
+        );
+        assert_eq!(row.size_bytes, Some(241782));
+        assert_eq!(
+            flatpak_installation_flag("system (extra)").as_deref(),
+            Some("--installation=extra")
+        );
+        assert!(flatpak_ref("runtime/org.example.Draw/x86_64/stable").is_none());
+        assert!(flatpak_ref("org.example.Draw/x86_64/--all").is_none());
+        assert!(flatpak_installation_flag("system (--system)").is_none());
+    }
+
+    #[test]
+    fn snap_rows_exclude_platform_and_service_packages() {
+        let mut snap = json!({
+            "type": "app", "status": "active", "name": "photo-app_user1", "revision": "421",
+            "title": "Photos", "installed-size": 4096,
+            "apps": [{ "desktop-file": "/var/lib/snapd/desktop/applications/photos.desktop" }]
+        });
+        assert_eq!(snap_row(&snap).unwrap().id, "photo-app_user1:421");
+        snap["type"] = json!("base");
+        assert!(snap_row(&snap).is_none());
+        snap["type"] = json!("app");
+        snap["apps"][0]["daemon"] = json!("simple");
+        assert!(snap_row(&snap).is_none());
+        assert!(!snap_name_is_valid("photos/../core"));
+        assert!(!snap_name_is_valid("--purge"));
+    }
+
+    #[test]
+    fn snap_removal_request_addresses_one_package_and_enables_polkit() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let response = thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let mut reader = BufReader::new(&mut server);
+            let mut line = String::new();
+            let mut headers = Vec::new();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+                headers.push(line.clone());
+            }
+            assert_eq!(headers[0], "POST /v2/snaps/photo-app HTTP/1.0\r\n");
+            assert!(
+                headers
+                    .iter()
+                    .any(|line| line == "X-Allow-Interaction: true\r\n")
+            );
+            let mut body = [0; 19];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(&body, br#"{"action":"remove"}"#);
+            server
+                .write_all(b"HTTP/1.0 202 Accepted\r\n\r\n{\"type\":\"async\",\"change\":\"53\"}")
+                .unwrap();
+        });
+        let result = snap_exchange(client, "/v2/snaps/photo-app", true).unwrap();
+        response.join().unwrap();
+        assert_eq!(result["change"], "53");
+    }
+}
