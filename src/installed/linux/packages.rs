@@ -12,7 +12,7 @@ use std::time::Duration;
 mod rpm_policy;
 mod rpm_transaction;
 
-const APPLICATIONS: &str = "/usr/share/applications";
+pub(super) const APPLICATIONS: &str = "/usr/share/applications";
 const PKEXEC: &str = "/usr/bin/pkexec";
 const DPKG_QUERY: &str = "/usr/bin/dpkg-query";
 const DPKG: &str = "/usr/bin/dpkg";
@@ -128,9 +128,13 @@ pub(super) fn is_safe_launcher(path: &Path) -> bool {
 
 fn system_executable(path: &str) -> bool {
     let path = Path::new(path);
-    fs::metadata(path).is_ok_and(|meta| {
-        meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0 && meta.mode() & 0o111 != 0
-    }) && trusted_parents(path)
+    trusted_system_file(path) && fs::metadata(path).is_ok_and(|meta| meta.mode() & 0o111 != 0)
+}
+
+fn trusted_system_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0)
+        && trusted_parents(path)
         && fs::canonicalize(path).is_ok_and(|canonical| trusted_parents(&canonical))
 }
 
@@ -419,7 +423,7 @@ fn rpm_package(line: &str) -> Option<Package> {
         } else {
             format!("{epoch}:{version}-{release}")
         },
-        install_time: installed.parse().ok(),
+        install_time: Some(installed.parse().ok()?),
         size_bytes: size.parse().ok(),
         protection: Protection::Allowed,
     })
@@ -664,7 +668,7 @@ fn run_pacman(
     command: &mut Command,
     package: &Package,
 ) -> Result<(ExitStatus, String, bool), String> {
-    run_interactive(command, b"n\n", |output| {
+    run_interactive(command, None, |output| {
         if output.contains("[y/N] ") {
             // In particular, never accept the separate HoldPkg prompt.
             Some(false)
@@ -678,7 +682,7 @@ fn run_pacman(
 
 fn run_interactive(
     command: &mut Command,
-    decline: &[u8],
+    tty_prompt: Option<&[u8]>,
     confirm: impl Fn(&str) -> Option<bool>,
 ) -> Result<(ExitStatus, String, bool), String> {
     let (mut reader, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
@@ -695,6 +699,12 @@ fn run_interactive(
     let mut transcript = Vec::new();
     let mut buffer = [0; 4096];
     let mut confirmed = false;
+    let mut prompt_tail = Vec::new();
+    let decline = if tty_prompt.is_some() {
+        b"\x03".as_slice()
+    } else {
+        b"n\n"
+    };
     loop {
         let count = match reader.read(&mut buffer) {
             Ok(0) => break,
@@ -705,11 +715,29 @@ fn run_interactive(
                 let _ = reader.set_read_timeout(None);
                 continue;
             }
-            Err(_) => break,
+            Err(_) => {
+                reject_plan(&mut input, decline);
+                break;
+            }
         };
-        if transcript.len() < 64 * 1024 {
-            transcript.extend_from_slice(&buffer[..count]);
-        } else {
+        let retained = count.min(64 * 1024 - transcript.len());
+        transcript.extend_from_slice(&buffer[..retained]);
+        if confirmed {
+            // A private terminal stays open while the authorized transaction runs.
+            // Abort any further question, including a prompt split across reads.
+            if let Some(marker) = tty_prompt
+                && input.is_some()
+            {
+                prompt_tail.extend_from_slice(&buffer[..count]);
+                if prompt_tail.windows(marker.len()).any(|part| part == marker) {
+                    reject_plan(&mut input, decline);
+                }
+                let keep = prompt_tail.len().saturating_sub(marker.len() - 1);
+                prompt_tail.drain(..keep);
+            }
+            continue;
+        }
+        if retained != count {
             reject_plan(&mut input, decline);
         }
         if input.is_some()
@@ -718,11 +746,14 @@ fn run_interactive(
         {
             if accept {
                 confirmed = reply.write_all(b"y\n").is_ok();
+                if confirmed && tty_prompt.is_some() {
+                    input = Some(reply);
+                }
             } else {
                 let _ = reply.write_all(decline);
             }
         }
-        let timeout = input.as_ref().map(|_| Duration::from_secs(30));
+        let timeout = (input.is_some() && !confirmed).then_some(Duration::from_secs(30));
         let _ = reader.set_read_timeout(timeout);
     }
     drop(input);

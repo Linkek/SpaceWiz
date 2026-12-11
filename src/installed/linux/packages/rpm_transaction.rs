@@ -1,7 +1,7 @@
 use super::InstalledApp;
 use super::{
     Outcome, Package, RPM, command, command_error, read_bounded, removal_command, run_interactive,
-    shell_quote, status_or_error, system_executable,
+    shell_quote, status_or_error, system_executable, trusted_system_file,
 };
 use std::path::Path;
 
@@ -52,7 +52,11 @@ pub(super) fn route() -> Option<Route> {
         (true, true) => {
             // Both tools can be installed together. Use the distribution's native
             // frontend so its locks and protections survive the authorization wait.
-            let release = read_bounded(Path::new("/etc/os-release"), 64 * 1024)?;
+            let os_release = Path::new("/etc/os-release");
+            if !trusted_system_file(os_release) {
+                return None;
+            }
+            let release = read_bounded(os_release, 64 * 1024)?;
             let release = std::str::from_utf8(&release).ok()?;
             let mut ids = release
                 .lines()
@@ -99,7 +103,7 @@ pub(super) fn uninstall(app: &InstalledApp, package: &Package) -> Result<Outcome
                     "remove",
                 ])
                 .arg(&package.target);
-            let (status, transcript, confirmed) = run_interactive(&mut child, b"n\n", |text| {
+            let (status, transcript, confirmed) = run_interactive(&mut child, None, |text| {
                 text.contains(DNF_PROMPT)
                     .then(|| dnf_plan_matches(text, package))
             })?;
@@ -144,7 +148,7 @@ pub(super) fn uninstall(app: &InstalledApp, package: &Package) -> Result<Outcome
                 "/dev/null",
             ]);
             let (status, transcript, confirmed) =
-                run_interactive(&mut terminal, b"\x03", |text| {
+                run_interactive(&mut terminal, Some(b"<prompt "), |text| {
                     text.contains("</prompt>")
                         .then(|| zypper_plan_matches(text, name, arch, &package.version))
                 })?;
@@ -369,5 +373,41 @@ mod tests {
         ] {
             assert!(!check(&bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn private_terminal_aborts_a_second_question_after_confirming_the_reviewed_plan() {
+        if !Path::new(SCRIPT).exists() || !Path::new("/usr/bin/timeout").exists() {
+            return;
+        }
+        let fixture = r#"trap 'exit 23' INT
+printf '<prompt id="0">reviewed</prompt>\n'
+IFS= read -r answer </dev/tty && test "$answer" = y || exit 29
+printf '<pro'
+sleep 0.1
+printf 'mpt id="9">unexpected</prompt>\n'
+IFS= read -r second </dev/tty && exit 30
+exit 31"#;
+        let mut child = command("/usr/bin/timeout");
+        child.args([
+            "8",
+            SCRIPT,
+            "--quiet",
+            "--return",
+            "--flush",
+            "--command",
+            fixture,
+            "/dev/null",
+        ]);
+        let (status, transcript, confirmed) =
+            run_interactive(&mut child, Some(b"<prompt "), |text| {
+                text.contains("reviewed</prompt>").then_some(true)
+            })
+            .unwrap();
+        assert!(confirmed, "{transcript}");
+        assert!(
+            matches!(status.code(), Some(23 | 130)),
+            "{status} {transcript}"
+        );
     }
 }

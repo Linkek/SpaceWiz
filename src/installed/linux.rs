@@ -541,31 +541,13 @@ struct DesktopApp {
 
 fn desktop_apps() -> Vec<DesktopApp> {
     let (home_data, system_dirs) = xdg_data_roots();
-    let mut seen = HashSet::new();
     let mut entries = Vec::new();
-    let mut system_launchers = HashSet::new();
-    for (root, user) in home_data
-        .into_iter()
-        .map(|path| (path, true))
-        .chain(system_dirs.into_iter().map(|path| (path, false)))
-    {
-        if root.ends_with("flatpak/exports/share") || root == Path::new("/var/lib/snapd/desktop") {
-            continue;
-        }
-        let dir = root.join("applications");
-        walk_desktop_entries(&dir, &dir, 0, &mut |id, path| {
-            let entry = desktop_entry(path);
-            if !user && entry.is_some() && packages::is_system_launcher(path) {
-                system_launchers.insert(path.to_path_buf());
-            }
-            if !seen.insert(id.clone()) {
-                return;
-            }
-            if let Some(entry) = entry {
-                entries.push((id, path.to_path_buf(), entry, user));
-            }
-        });
-    }
+    let system_launchers = desktop_registrations(
+        home_data,
+        system_dirs,
+        Path::new(packages::APPLICATIONS),
+        |id, path, entry, user| entries.push((id, path.to_path_buf(), entry, user)),
+    );
     let (mut owners, launcher_counts) =
         packages::owners(system_launchers.iter().map(PathBuf::as_path));
     let authorization_available = packages::authorization_available();
@@ -600,6 +582,52 @@ fn desktop_apps() -> Vec<DesktopApp> {
             }
         })
         .collect()
+}
+
+fn desktop_registrations(
+    home_data: Option<PathBuf>,
+    system_dirs: Vec<PathBuf>,
+    native_dir: &Path,
+    mut add: impl FnMut(String, &Path, DesktopEntry, bool),
+) -> HashSet<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut launchers = HashSet::new();
+    let mut counted_native_dir = false;
+    let mut nested_system_dir = false;
+    for (root, user) in home_data
+        .into_iter()
+        .map(|path| (path, true))
+        .chain(system_dirs.into_iter().map(|path| (path, false)))
+    {
+        if root.ends_with("flatpak/exports/share") || root == Path::new("/var/lib/snapd/desktop") {
+            continue;
+        }
+        let dir = root.join("applications");
+        let native = dir == native_dir;
+        counted_native_dir |= native;
+        nested_system_dir |= !user && dir.starts_with(native_dir);
+        walk_desktop_entries(&dir, &dir, 0, &mut |id, path| {
+            let entry = desktop_entry(path);
+            // Count all visible sibling registrations, including shadowed rows
+            // and names which cannot themselves be selected for native removal.
+            if native && entry.is_some() {
+                launchers.insert(path.to_owned());
+            }
+            if seen.insert(id.clone())
+                && let Some(entry) = entry
+            {
+                add(id, path, entry, user);
+            }
+        });
+    }
+    if nested_system_dir && !counted_native_dir {
+        walk_desktop_entries(native_dir, native_dir, 0, &mut |_, path| {
+            if desktop_entry(path).is_some() {
+                launchers.insert(path.to_owned());
+            }
+        });
+    }
+    launchers
 }
 
 fn walk_desktop_entries(
@@ -705,6 +733,42 @@ fn command_error(context: &str, output: &Output) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_launcher_counts_include_unicode_siblings_outside_an_xdg_override() {
+        let token = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            env::temp_dir().join(format!("spacewiz-launchers-{}-{token}", std::process::id()));
+        let native = root.join("share/applications");
+        let nested = native.join("group");
+        let user = root.join("user");
+        let selected = nested.join("applications/viewer.desktop");
+        let sibling = native.join("畫.desktop");
+        let shadow = user.join("applications/畫.desktop");
+        for path in [&selected, &sibling, &shadow] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                "[Desktop Entry]\nType=Application\nName=Viewer\nExec=viewer\n",
+            )
+            .unwrap();
+        }
+        for data in [nested, root.join("share")] {
+            let mut shown = Vec::new();
+            let counted =
+                desktop_registrations(Some(user.clone()), vec![data], &native, |_, path, _, _| {
+                    shown.push(path.to_owned())
+                });
+            assert_eq!(counted, HashSet::from([selected.clone(), sibling.clone()]));
+            assert!(shown.contains(&selected));
+            assert!(shown.contains(&shadow));
+            assert!(!shown.contains(&sibling));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn snap_pending_verifies_the_change_and_then_the_exact_package() {
