@@ -1,0 +1,10 @@
+[package]
+name = "wiz-ui"
+version = "0.1.0"
+edition = "2024"
+description = "Shared desktop controls for SpaceWiz and FindWiz"
+license-file = "LICENSE"
+repository = "https://github.com/Linkek/SpaceWiz"
+
+[dependencies]
+egui = { version = "0.34.3", default-features = false }
