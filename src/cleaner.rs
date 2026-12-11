@@ -43,6 +43,8 @@ struct Root {
     ancestors: Vec<DirectoryStamp>,
     #[cfg(windows)]
     owner_sid: Vec<u8>,
+    #[cfg(windows)]
+    allow_system_owner: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -173,7 +175,7 @@ fn open_cache_target_with_anchors(
     let anchor = if let Some(anchor) = anchors.get(&anchor_path) {
         Arc::clone(anchor)
     } else {
-        let anchor = Arc::new(platform::open_root(anchor_path.clone())?);
+        let anchor = Arc::new(platform::open_anchor(anchor_path.clone())?);
         anchors.insert(anchor_path, Arc::clone(&anchor));
         anchor
     };
@@ -226,6 +228,8 @@ fn clone_view(root: &Root) -> io::Result<Root> {
         ancestors: Vec::new(),
         #[cfg(windows)]
         owner_sid: root.owner_sid.clone(),
+        #[cfg(windows)]
+        allow_system_owner: root.allow_system_owner,
     })
 }
 
@@ -241,6 +245,8 @@ fn child_view(parent: &Root, name: OsString, directory: File) -> Root {
         ancestors: Vec::new(),
         #[cfg(windows)]
         owner_sid: parent.owner_sid.clone(),
+        #[cfg(windows)]
+        allow_system_owner: false,
     }
 }
 
@@ -982,6 +988,70 @@ mod tests {
         drop(writer);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn system_owner_exception_is_limited_to_trusted_cache_anchors() {
+        use windows_sys::Win32::Security::{
+            CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WinLocalSystemSid,
+        };
+
+        let mut system_sid = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut length = system_sid.len() as u32;
+        assert_ne!(
+            unsafe {
+                CreateWellKnownSid(
+                    WinLocalSystemSid,
+                    std::ptr::null_mut(),
+                    system_sid.as_mut_ptr().cast(),
+                    &mut length,
+                )
+            },
+            0
+        );
+        system_sid.truncate(length as usize);
+        assert_eq!(system_sid, platform::LOCAL_SYSTEM_SID);
+        let distinct_user = &[1, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0];
+        assert!(platform::owner_sid_allowed(
+            &system_sid,
+            distinct_user,
+            true
+        ));
+        assert!(!platform::owner_sid_allowed(
+            &system_sid,
+            distinct_user,
+            false
+        ));
+        assert!(platform::owner_sid_allowed(
+            distinct_user,
+            distinct_user,
+            false
+        ));
+        let another_user = &[1, 1, 0, 0, 0, 0, 0, 5, 22, 0, 0, 0];
+        assert!(!platform::owner_sid_allowed(
+            another_user,
+            distinct_user,
+            true
+        ));
+
+        let fixture = Fixture::new();
+        fixture.directory("cache");
+        let anchor = platform::open_anchor(fixture.0.clone()).unwrap();
+        assert!(anchor.allow_system_owner);
+        platform::verify_root(&anchor).unwrap();
+        let cloned = clone_view(&anchor).unwrap();
+        platform::verify_root(&cloned).unwrap();
+        let directory =
+            platform::open_child_directory(&anchor, std::ffi::OsStr::new("cache")).unwrap();
+        let child = child_view(&anchor, OsString::from("cache"), directory);
+        assert!(!child.allow_system_owner);
+        platform::verify_root(&child).unwrap();
+        assert!(
+            !platform::open_root(fixture.0.clone())
+                .unwrap()
+                .allow_system_owner
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn fifo_is_excluded_before_opening() {
@@ -1008,8 +1078,8 @@ mod platform {
     use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        EqualSid, GetLengthSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, TOKEN_QUERY,
-        TOKEN_USER, TokenUser,
+        GetLengthSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::*;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -1043,6 +1113,14 @@ mod platform {
     }
 
     pub fn open_root(path: PathBuf) -> io::Result<Root> {
+        open_root_with_owner_policy(path, false)
+    }
+
+    pub fn open_anchor(path: PathBuf) -> io::Result<Root> {
+        open_root_with_owner_policy(path, true)
+    }
+
+    fn open_root_with_owner_policy(path: PathBuf, allow_system_owner: bool) -> io::Result<Root> {
         let directory = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | READ_CONTROL)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -1057,7 +1135,7 @@ mod platform {
             ));
         }
         let owner_sid = current_sid()?;
-        if !owned_by(&directory, &owner_sid)? {
+        if !has_allowed_owner(&directory, &owner_sid, allow_system_owner)? {
             return Err(io::Error::other(
                 "Temporary folder belongs to a different user",
             ));
@@ -1067,6 +1145,7 @@ mod platform {
             name: path.to_string_lossy().into_owned(),
             path,
             owner_sid,
+            allow_system_owner,
             kind: TargetKind::Temporary,
             filter: TargetFilter::All,
             recursive: false,
@@ -1093,7 +1172,7 @@ mod platform {
         if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
             || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
             || directory_identity(&current)? != directory_identity(&root.directory)?
-            || !owned_by(&current, &root.owner_sid)?
+            || !has_allowed_owner(&current, &root.owner_sid, root.allow_system_owner)?
         {
             return Err(changed());
         }
@@ -1319,6 +1398,26 @@ mod platform {
     }
 
     fn owned_by(file: &File, expected: &[u8]) -> io::Result<bool> {
+        has_allowed_owner(file, expected, false)
+    }
+
+    // The binary SID for S-1-5-18 (LocalSystem). This exception is used only
+    // while pinning and revalidating a catalog's trusted anchor directory.
+    pub(super) const LOCAL_SYSTEM_SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+
+    pub(super) fn owner_sid_allowed(
+        owner: &[u8],
+        expected: &[u8],
+        allow_system_owner: bool,
+    ) -> bool {
+        owner == expected || (allow_system_owner && owner == LOCAL_SYSTEM_SID)
+    }
+
+    fn has_allowed_owner(
+        file: &File,
+        expected: &[u8],
+        allow_system_owner: bool,
+    ) -> io::Result<bool> {
         let mut owner = null_mut();
         let mut descriptor = null_mut();
         let status = unsafe {
@@ -1336,8 +1435,13 @@ mod platform {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
-        let matches = !owner.is_null()
-            && unsafe { EqualSid(owner, expected.as_ptr().cast_mut().cast()) } != 0;
+        let matches = if owner.is_null() {
+            false
+        } else {
+            let length = unsafe { GetLengthSid(owner) } as usize;
+            let owner = unsafe { std::slice::from_raw_parts(owner.cast::<u8>(), length) };
+            owner_sid_allowed(owner, expected, allow_system_owner)
+        };
         unsafe { LocalFree(descriptor) };
         Ok(matches)
     }
@@ -1407,6 +1511,10 @@ mod platform {
             anchor: None,
             ancestors: Vec::new(),
         })
+    }
+
+    pub fn open_anchor(path: PathBuf) -> io::Result<Root> {
+        open_root(path)
     }
 
     pub fn directory_identity(directory: &File) -> io::Result<DirectoryIdentity> {
