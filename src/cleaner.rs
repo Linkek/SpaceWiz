@@ -196,6 +196,12 @@ fn open_cache_target_with_anchors(
     view.recursive = spec.recursive;
     view.anchor = Some(anchor);
     view.ancestors = ancestors;
+    // Discovery keeps identity handles without preventing another application
+    // from renaming or removing its cache directories while Cleaner is idle.
+    #[cfg(windows)]
+    {
+        view.directory = platform::observation_handle(&view)?;
+    }
     Ok(CleanupTarget {
         name: spec.label,
         path,
@@ -218,7 +224,7 @@ fn direct_components(path: &Path) -> io::Result<Vec<OsString>> {
 
 fn clone_view(root: &Root) -> io::Result<Root> {
     Ok(Root {
-        directory: root.directory.try_clone()?,
+        directory: platform::protected_directory(root)?,
         path: root.path.clone(),
         name: root.name.clone(),
         kind: root.kind,
@@ -1052,6 +1058,29 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn idle_cache_observation_allows_rename_and_refuses_stale_preview() {
+        let fixture = Fixture::new();
+        fixture.directory("cache/nested");
+        fixture.old_file("cache/nested/selected.bin", 19);
+        let target = fixture.cache_target("cache", true, TargetFilter::All);
+        let cancelled = AtomicBool::new(false);
+        let cache = preview(std::slice::from_ref(&target), &cancelled);
+        assert_eq!(cache.entries.len(), 1);
+        let original = fixture.0.join("original");
+        fs::rename(fixture.0.join("cache"), &original).unwrap();
+        fixture.directory("cache/nested");
+        let replacement = fixture.old_file("cache/nested/selected.bin", 19);
+        let report = clean(&cache.entries, &cancelled);
+        assert_eq!((report.deleted_files, report.skipped_files), (0, 1));
+        assert!(original.join("nested/selected.bin").exists());
+        assert!(replacement.exists());
+        let refreshed = preview(&[target], &cancelled);
+        assert!(refreshed.entries.is_empty());
+        assert_eq!(refreshed.incomplete_targets, vec![fixture.0.join("cache")]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn fifo_is_excluded_before_opening() {
@@ -1123,7 +1152,7 @@ mod platform {
     fn open_root_with_owner_policy(path: PathBuf, allow_system_owner: bool) -> io::Result<Root> {
         let directory = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | READ_CONTROL)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&path)?;
         let information = information(&directory)?;
@@ -1163,9 +1192,21 @@ mod platform {
     }
 
     pub fn verify_root(root: &Root) -> io::Result<()> {
+        observation_handle(root).map(|_| ())
+    }
+
+    pub fn observation_handle(root: &Root) -> io::Result<File> {
+        checked_directory(root, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    }
+
+    pub fn protected_directory(root: &Root) -> io::Result<File> {
+        checked_directory(root, FILE_SHARE_READ | FILE_SHARE_WRITE)
+    }
+
+    fn checked_directory(root: &Root, sharing: u32) -> io::Result<File> {
         let current = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | READ_CONTROL)
+            .share_mode(sharing)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&root.path)?;
         let info = information(&current)?;
@@ -1176,7 +1217,7 @@ mod platform {
         {
             return Err(changed());
         }
-        Ok(())
+        Ok(current)
     }
 
     pub fn open_child_directory(root: &Root, name: &std::ffi::OsStr) -> io::Result<File> {
@@ -1530,6 +1571,10 @@ mod platform {
             return Err(changed());
         }
         Ok(())
+    }
+
+    pub fn protected_directory(root: &Root) -> io::Result<File> {
+        root.directory.try_clone()
     }
 
     pub fn open_child_directory(root: &Root, name: &std::ffi::OsStr) -> io::Result<File> {
